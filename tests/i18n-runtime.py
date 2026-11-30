@@ -62,7 +62,6 @@ ShellRoot {
       app: "Preview"; summary: "Sign-in"; body: "Sample notification"
       timestamp: 1790930400000; count: 12
       snoozeAvailable: true
-      offers: ({codes:"482913 731208", link:"https://example.com", meeting: stepper.step % 2 === 1})
       copiedCode: "482913"
       deeds: [{kind:"code", value:"482913", text:""}, {kind:"code", value:"731208", text:""}, {kind:"link", value:"https://example.com", text:"", meeting: stepper.step % 2 === 1}]
     }

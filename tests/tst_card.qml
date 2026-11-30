@@ -10,18 +10,23 @@ Item {
   height: 400
   NotificationCard {
     id: card
+    property var actions: [
+      {
+        identifier: "read",
+        text: "Mark read"
+      }
+    ]
+    property var offers: ({
+        codes: "",
+        link: "",
+        meeting: false
+      })
     x: 20
     y: 20
     width: 420
     app: "Test"
     summary: "Test title"
     body: "Test message"
-    actions: [
-      {
-        identifier: "read",
-        text: "Mark read"
-      }
-    ]
     // As the service passes them: buttons in draw/number order from actions and offers.
     deeds: Logic.deeds({
       actionsJson: JSON.stringify(actions || []),

@@ -26,6 +26,7 @@ for name in ("Commons", "Ui"):
 import Quickshell
 import qs.Commons
 import qs.Commons as Commons
+import "plugin/NotificationLogic.js" as NotificationLogic
 import "plugin/components"
 ShellRoot {
   FloatingWindow {
@@ -35,13 +36,15 @@ ShellRoot {
     color: "#151521"
     NotificationCard {
       id: card
+      property var actions: [{identifier:"open",text:"Open Teams"},{identifier:"read",text:"Mark as read"}]
+      property var offers: ({codes:"",link:"",meeting:false})
       x: 20; y: 20
       width: 420
       image: Qt.resolvedUrl("avatar.svg").toString()
       app: "Vivaldi"; appIcon: "vivaldi"; summary: "Alex · Design review"
       body: "The updated files are ready. Have a look when you have a moment."
       timestamp: 1790930400000
-      actions: [{identifier:"open",text:"Open Teams"},{identifier:"read",text:"Mark as read"}]
+      deeds: NotificationLogic.deeds({actionsJson: JSON.stringify(actions || []), execActions: ""}, offers || {})
       count: 3
       timeoutMs: 8000; remainingMs: 8000
     }
@@ -63,6 +66,14 @@ ShellRoot {
       }
       return ""
     }
+    function child(item, name) {
+      if (item.objectName === name) return item
+      for (var i = 0; i < item.children.length; i++) {
+        var found = window.child(item.children[i], name)
+        if (found) return found
+      }
+      return null
+    }
     // A throw inside a handler stops the chain and the run waits for its timeout: exit at once.
     function fail(reason) {
       console.log("FAIL: state " + step.index + ": " + reason)
@@ -72,8 +83,14 @@ ShellRoot {
       id: step
       interval: 500; running: true; repeat: false
       property int index: 0
+      readonly property var actionStates: [0, 1, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
       onTriggered: {
         if (card.implicitHeight > 330) return window.fail("card overflow: " + card.implicitHeight + " px")
+        var footer = window.child(card, "notificationFooter"), more = window.child(card, "moreActionsButton")
+        var expectsFooter = step.actionStates.indexOf(step.index) >= 0
+        if (footer.visible !== expectsFooter) return window.fail("footer visible=" + footer.visible + " expected " + expectsFooter)
+        if (more.visible !== (step.index === 5)) return window.fail("moreActionsButton visible=" + more.visible)
+        if (step.index === 5 && !window.child(card, "overflowAction-settings").visible) return window.fail("overflowAction-settings not visible")
         var spill = window.overflow(card)
         if (spill) return window.fail(spill)
         card.grabToImage(function(result) {

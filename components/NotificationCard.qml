@@ -34,12 +34,6 @@ Rectangle {
   property int urgency: 1
   property double timestamp: 0
   property int count: 1
-  property var actions: []
-  property var offers: ({
-      codes: "",
-      link: "",
-      meeting: false
-    })
   property bool snoozeAvailable: false
   property string copiedCode: ""
   property bool snoozeExpanded: false
@@ -112,7 +106,8 @@ Rectangle {
     return image.charAt(0) === "/" ? Util.fileUrl(image) : ""
   }
   readonly property string contentImageSource: showImages ? safeImageSource : ""
-  onActionsChanged: actionsExpanded = false
+  readonly property string deedsKey: JSON.stringify(deeds)
+  onDeedsKeyChanged: actionsExpanded = false
   onBusyChanged: if (busy)
     actionsExpanded = false
   Keys.onEscapePressed: {
@@ -320,8 +315,9 @@ Rectangle {
           visible: contentImage.status === Image.Ready
           color: Util.alpha(root.ink, 0.055)
           radius: FoamyStyle.radius
+          clip: true
           // Keep the mask layer stable while asynchronous loading and screen scaling settle.
-          layer.enabled: true
+          layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
           layer.effect: MultiEffect {
             maskEnabled: true
             maskSource: imageMask
@@ -469,7 +465,7 @@ Rectangle {
     radius: imageTile.radius
     color: "white"
     visible: false
-    layer.enabled: true
+    layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
   }
 
   component FooterButton: Controls.AbstractButton {

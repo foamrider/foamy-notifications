@@ -57,18 +57,17 @@ Item {
   readonly property string barPosition: shell && shell.barConfig ? String(shell.barConfig.position || "top") : "top"
   readonly property bool barVertical: barPosition === "left" || barPosition === "right"
   readonly property int defaultBarSize: barVertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal
-  readonly property int liveBarSize: {
+  function barClearanceFor(screenName) {
     var bar = shell && shell.bar ? shell.bar : null
     if (!bar)
-      return defaultBarSize
+      return defaultBarSize + Style.gapsOut
     if (bar.barHidden)
-      return 0
+      return Style.gapsOut
     // A notch can thicken the bar on one screen (barSizeFor); the host's own
     // panels fall back to barSize the same way.
-    var size = Number(typeof bar.barSizeFor === "function" ? bar.barSizeFor(service.focusedMonitor) : bar.barSize)
-    return isFinite(size) && size > 0 ? size : defaultBarSize
+    var size = Number(typeof bar.barSizeFor === "function" ? bar.barSizeFor(screenName) : bar.barSize)
+    return (isFinite(size) && size > 0 ? size : defaultBarSize) + Style.gapsOut
   }
-  readonly property int barClearance: liveBarSize + Style.gapsOut
 
   // Live Notification objects by originalId, kept OUT of the ListModels: a
   // QObject stored in a model role becomes a dangling C++ pointer when the
@@ -277,10 +276,6 @@ Item {
   onGlobalSnoozeUntilChanged: if (globalSnoozeUntil > 0 && sharingActive)
     sharingOfferHandled = true
 
-  function offersFor(row) {
-    return Features.offers(row)
-  }
-
   function featureAction(group, kind, value) {
     // Resolve the current card so stale delegates cannot act on replacement text.
     var row = displayGroups.find(function (row) {
@@ -303,10 +298,7 @@ Item {
         finishAction(row.key, "Clipboard is busy. Try again.")
         return
       }
-      clipboardProc.entryKey = row.key
-      clipboardProc.value = value
-      clipboardProc.mode = "copy"
-      clipboardProc.running = true
+      startClipboard("copy", row.key, value)
     } else if (kind === "link" && value === offers.link && Security.safeHttpUrl(value)) {
       if (!Qt.openUrlExternally(Security.safeHttpUrl(value)))
         finishAction(row.key, "Could not open the link. Try again.")
@@ -346,39 +338,59 @@ Item {
         restart()
         return
       }
-      clipboardProc.entryKey = ""
-      clipboardProc.value = service.clipboardSecret
-      clipboardProc.mode = "clear"
-      clipboardProc.running = true
+      service.startClipboard("clear", "", service.clipboardSecret)
     }
   }
+
+  function startClipboard(mode, entryKey, value) {
+    clipboardProc.entryKey = entryKey
+    clipboardProc.value = value
+    clipboardProc.mode = mode
+    clipboardProc.inFlight = true
+    clipboardProc.stdinEnabled = true
+    clipboardProc.running = true
+  }
+
+  function finishClipboard(code, status) {
+    if (!clipboardProc.inFlight)
+      return
+    clipboardProc.inFlight = false
+    if (code === 0 && status === 0 && clipboardProc.mode === "copy") {
+      service.clipboardSecret = clipboardProc.value
+      service.clipboardCopiedKey = clipboardProc.entryKey
+      clipboardExpiry.restart()
+      service.finishAction(clipboardProc.entryKey, "")
+    } else if (clipboardProc.mode === "copy")
+      service.finishAction(clipboardProc.entryKey, "Could not copy the code. Check wl-copy and try again.")
+    else {
+      if (code !== 0 || status !== 0)
+        service.reportPersistenceError("Could not check or clear the verification-code clipboard")
+      service.clipboardSecret = ""
+      service.clipboardCopiedKey = ""
+    }
+    clipboardProc.entryKey = ""
+    clipboardProc.value = ""
+    clipboardProc.stdinEnabled = true
+  }
+
   Process {
     id: clipboardProc
+    property bool inFlight: false
     property string entryKey: ""
     property string value: ""
     property string mode: "copy"
-    command: ["bash", Qt.resolvedUrl("bin/notification-clipboard").toString().replace(/^file:\/\//, ""), mode]
+    command: ["bash", service.pluginDir + "/bin/notification-clipboard", mode]
     stdinEnabled: true
     onStarted: {
       write(value + "\n")
       stdinEnabled = false
     }
     onExited: function (code, status) {
-      if (code === 0 && status === 0 && mode === "copy") {
-        service.clipboardSecret = value
-        service.clipboardCopiedKey = entryKey
-        clipboardExpiry.restart()
-        service.finishAction(entryKey, "")
-      } else if (mode === "copy")
-        service.finishAction(entryKey, "Could not copy the code. Check wl-copy and try again.")
-      else {
-        if (code !== 0 || status !== 0)
-          service.reportPersistenceError("Could not check or clear the verification-code clipboard")
-        service.clipboardSecret = ""
-        service.clipboardCopiedKey = ""
-      }
-      value = ""
-      stdinEnabled = true
+      service.finishClipboard(code, status)
+    }
+    onRunningChanged: {
+      if (!running)
+        service.finishClipboard(127, 0)
     }
   }
 
@@ -3240,7 +3252,7 @@ Item {
         right: true
       }
       margins {
-        top: service.barClearance + Style.space(8)
+        top: service.barClearanceFor(service.sharingPromptScreen) + Style.space(8)
         right: Style.space(8)
       }
       implicitWidth: Style.space(390)
@@ -3315,7 +3327,7 @@ Item {
       mask: Region {
         item: popupColumn
       }
-      readonly property var placement: NotificationLogic.popupPlacement(service.barPosition, service.barClearance, Style.gapsOut)
+      readonly property var placement: NotificationLogic.popupPlacement(service.barPosition, service.barClearanceFor(popupWindow.screenName), Style.gapsOut)
       // Cards that do not fit the screen height wait in the overflow queue, like
       // those past maxVisible. Not while the pointer holds the stack: nothing
       // moves under it, and this runs again when the pointer leaves. Counted
@@ -3362,10 +3374,6 @@ Item {
           id: card
           required property string entryJson
           readonly property var modelData: JSON.parse(entryJson)
-          // Any change to the group gives a new modelData; the string only
-          // changes with the actions, so an open "More actions" menu stays
-          // open when, for example, a duplicate joins the group.
-          readonly property string actionsJson: modelData.actionsJson || "[]"
           property bool retired: false
           property real entranceOffset: 0
           transform: Translate {
@@ -3426,8 +3434,6 @@ Item {
           urgency: modelData.urgency
           timestamp: modelData.timestamp
           count: modelData.keys.length
-          actions: JSON.parse(actionsJson)
-          offers: service.offersFor(modelData)
           copiedCode: service.clipboardCopiedKey === modelData.key ? service.clipboardSecret : ""
           snoozeAvailable: true
           onFeatureRequested: function (kind, value) {

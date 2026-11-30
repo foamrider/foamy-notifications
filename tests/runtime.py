@@ -65,7 +65,9 @@ context_path.write_text(
     )
 )
 (bin_dir / "hyprctl").write_text(
-    """#!/usr/bin/env python3
+    "#!"
+    + sys.executable
+    + """
 import json,sys
 from pathlib import Path
 data=json.loads(Path(CONTEXT_PATH).read_text())
@@ -190,6 +192,8 @@ testhost.make(base, app, env, session_bus=os.environ["DBUS_SESSION_BUS_ADDRESS"]
 env["PATH"] = str(bin_dir) + ":" + env["PATH"]
 for key in ["DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"]:
     env.pop(key, None)
+if CENTER:
+    env["FOAMY_NOTIFICATION_CENTER_TEST_IPC"] = "1"
 log = (base / "runtime.log").open("w")
 process = hostenv.ProcessGroup(["quickshell", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
 

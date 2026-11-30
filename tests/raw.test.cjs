@@ -127,3 +127,19 @@ test('DND critical option archives raw critical alerts including CLI senders and
  s.receiveNotification(n);flush()
  assert.equal(rows.length,0);assert.equal(writes.length,0)
 })
+
+test('anchor unescaping stays linear on 16 KiB unclosed tags and never crosses earlier tag boundaries',()=>{
+ const Markup=require('./qml-js.cjs')('Markup.js')
+ assert.equal(Markup.render('<a bad>x <a href="https://example.com">label</a>'),'&lt;a bad&gt;x label')
+ assert.equal(Markup.oneLine('<a bad>x <a href="https://example.com">label</a>'),'<a bad>x label')
+ assert.equal(Markup.render('<a bad <a href="https://example.com">label</a>'),'&lt;a bad label')
+ assert.equal(Markup.render('<a bad </a>'),'&lt;a bad &lt;/a&gt;')
+ assert.equal(Markup.render('Visit <a href="https://a.test"><b>first</b></a> and <A HREF="https://b.test">second</A>!'),'Visit <b>first</b> and second!')
+ for(const payload of ['<a >'.repeat(4096),'<a '.repeat(4096)+'>']) {
+  const started=performance.now()
+  const rendered=Markup.render(payload)
+  const elapsed=performance.now()-started
+  assert.ok(!rendered.includes('<a'),payload.slice(0,12))
+  assert.ok(elapsed<50,`Markup.render took ${elapsed.toFixed(1)} ms on 16 KiB unclosed <a tags`)
+ }
+})

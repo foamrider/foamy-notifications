@@ -43,7 +43,7 @@ for anchors, size in (
     ),
     (
         "      anchors {\n        top: true\n        right: true\n      }\n      margins {\n"
-        "        top: service.barClearance + Style.space(8)\n        right: Style.space(8)\n      }\n",
+        "        top: service.barClearanceFor(service.sharingPromptScreen) + Style.space(8)\n        right: Style.space(8)\n      }\n",
         "",
     ),
 ):
@@ -55,7 +55,19 @@ import Quickshell
 import Quickshell.Io
 import "plugin" as Plugin
 ShellRoot {
- Plugin.Service { id: notifications }
+ QtObject {
+  id: fakeBar
+  property bool barHidden: false
+  property int barSize: 26
+  property var sizes: ({"TEST-1": 26, "TEST-2": 48})
+  function barSizeFor(name) { return sizes[name] || barSize }
+ }
+ QtObject {
+  id: fakeShell
+  property var barConfig: ({"position": "top"})
+  property var bar: fakeBar
+ }
+ Plugin.Service { id: notifications; shell: fakeShell }
  IpcHandler {
   target: "windows-test"
   // Each popup window: its output, whether it shows, and its stack's cards.
@@ -65,7 +77,7 @@ ShellRoot {
    })
    return JSON.stringify(variants.instances.map(function (window) {
     var stack = window.contentItem.children.find(function (item) { return item.groups !== undefined && item.waiting !== undefined })
-    return { name: window.screen ? window.screen.name : "", visible: window.visible, groups: stack.groups.map(function (group) { return group.key }), cards: stack.count, waiting: stack.waiting }
+    return { name: window.screen ? window.screen.name : "", visible: window.visible, topMargin: stack.anchors.topMargin, groups: stack.groups.map(function (group) { return group.key }), cards: stack.count, waiting: stack.waiting }
    }).sort(function (a, b) { return a.name < b.name ? -1 : 1 }))
   }
  }
@@ -189,13 +201,19 @@ try:
     shown = [group["key"] for group in snapshot["groups"]]
     wait_for(
         lambda: (
-            windows()
+            [{k: v for k, v in w.items() if k != "topMargin"} for w in windows()]
             == [
                 {"name": "TEST-1", "visible": True, "groups": shown, "cards": 2, "waiting": 1},
                 {"name": "TEST-2", "visible": False, "groups": [], "cards": 0, "waiting": 1},
             ]
         ),
         "TEST-1 shows " + repr(shown) + " with one waiting, TEST-2 nothing",
+    )
+    # Asymmetric bar heights (26 px on TEST-1, 48 px on TEST-2): each output's
+    # popup stack clears its own bar, not focusedMonitor's.
+    w1, w2 = windows()
+    assert w2["topMargin"] - w1["topMargin"] == 22, (
+        f"expected TEST-2 topMargin 22 px thicker than TEST-1, got {w1['topMargin']} vs {w2['topMargin']}"
     )
     # The two on screen are dismissed; the waiting one then shows and expires
     # (normalTimeoutSec 1 by now): every card is destroyed and the window
@@ -206,7 +224,7 @@ try:
         assert ipc("notifications", "dismiss", summary) == "ok", summary + " was not on screen"
     wait_for(
         lambda: (
-            windows()
+            [{k: v for k, v in w.items() if k != "topMargin"} for w in windows()]
             == [
                 {"name": "TEST-1", "visible": False, "groups": [], "cards": 0, "waiting": 0},
                 {"name": "TEST-2", "visible": False, "groups": [], "cards": 0, "waiting": 0},

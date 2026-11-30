@@ -17,16 +17,14 @@ Item {
     app: "Test"
     summary: "Test title"
     body: "Test message"
-    actions: []
-    offers: ({
-        codes: "482913",
-        link: "",
-        meeting: false
-      })
     deeds: Logic.deeds({
       actionsJson: "[]",
       execActions: ""
-    }, offers || {})
+    }, {
+      codes: "482913",
+      link: "",
+      meeting: false
+    })
   }
   TestCase {
     name: "FoamyNotificationCardLight"

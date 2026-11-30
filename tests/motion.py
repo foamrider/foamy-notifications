@@ -55,7 +55,6 @@ ShellRoot {
   property string clipboardSecret: ""
   function stopKeyboard() {}
   function deedsFor(group) { return JSON.parse(group.actionsJson).map(function(a) { return {kind:"action",value:a.identifier,text:a.text} }) }
-  function offersFor(row) { return {codes:"", link:"", meeting:false} }
   function popupImageFor(row, role) { return "" }
   function featureAction(group, kind, value) {}
   function dismissGroup(group, fromClose) { popupColumn.groups=popupColumn.groups.filter(function(g) { return g.key!==group.key }) }
