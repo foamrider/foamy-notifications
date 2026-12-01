@@ -747,7 +747,10 @@ class HelperTest(unittest.TestCase):
         for path in [accepted, rejected]:
             key = path.name.removesuffix("-image")
             (history / (key + ".json")).write_text(json.dumps({"image": path.as_uri(), "summary": key}))
+        invalid = {"summary": "still readable", "timestamp": 3, "originalId": 1, "image": (old / ("x" * 256)).as_uri()}
+        (history / "3-1.json").write_text(json.dumps(invalid))
         self.box.ok("migrate")
+        self.assertEqual(self.box.saved("3-1", history=True), {**invalid, "image": ""})
         self.assertEqual(self.box.saved("1-1", history=True)["image"], (self.box.images / accepted.name).as_uri())
         self.assertEqual(self.box.saved("2-1", history=True), {"summary": "2-1", "image": ""})
         self.assertEqual((self.box.images / accepted.name).read_bytes(), accepted.read_bytes())

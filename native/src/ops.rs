@@ -466,13 +466,15 @@ fn rewrite(
         {
             let target = new_images.join_bytes(path.name());
             // An optional legacy image can be missing or rejected by the copy limit.
-            let uri = match fs::symlink_metadata(target.path()) {
-                Ok(meta) if meta.is_file() && meta.len() <= crate::images::IMAGE_LIMIT => {
-                    target.as_uri()?
-                }
-                Ok(_) => String::new(),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
-                Err(err) => return Err(err.into()),
+            let known_name =
+                image_name(path.name()).is_some() || legacy_name(path.name()).is_some();
+            let uri = if known_name
+                && fs::symlink_metadata(target.path())
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= crate::images::IMAGE_LIMIT)
+            {
+                target.as_uri()?
+            } else {
+                String::new()
             };
             row.insert(role.into(), Value::String(uri));
         }
