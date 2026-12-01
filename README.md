@@ -14,7 +14,9 @@ so no Python is needed. On other CPUs popups still show, but nothing is saved,
 focused or converted from image files, and popups stay on the last known
 monitor. Notification Center is optional.
 File-backed app icons and sender pictures also need `file` and ImageMagick 7
-(`magick`). Missing conversion tools keep the text, actions and icon fallback.
+(`magick`). The image cache requires user extended attributes and Linux file
+leases. When these or the conversion tools are unavailable, notifications keep
+their text, actions and icon fallback.
 
 Sender files are converted outside the shell to PNGs of at most 720 × 720 pixels,
 with the same decoder policy as Notification Center: no delegates or disk pixel

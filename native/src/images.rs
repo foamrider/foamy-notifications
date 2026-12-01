@@ -102,19 +102,12 @@ fn mark_generated(file: &File, name: &[u8], data: &[u8]) -> io::Result<()> {
         )
     } < 0
     {
-        let error = io::Error::last_os_error();
-        // Such stores can display the output but cannot prove ownership for cleanup.
-        if error.raw_os_error() != Some(libc::EOPNOTSUPP) {
-            return Err(error);
-        }
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn verified(path: &Path, name: &[u8]) -> bool {
-    let Ok(file) = open_image(path) else {
-        return false;
-    };
+fn verified(file: &File, name: &[u8]) -> bool {
     let mut stored = [0u8; 64];
     // SAFETY: the destination buffer has exactly the size passed here.
     let len = unsafe {
@@ -128,8 +121,8 @@ fn verified(path: &Path, name: &[u8]) -> bool {
     if len != stored.len() as isize {
         return false;
     }
-    read_image(&file)
-        .is_ok_and(|data| receipt(&file, name, &data).is_ok_and(|proof| proof.as_bytes() == stored))
+    read_image(file)
+        .is_ok_and(|data| receipt(file, name, &data).is_ok_and(|proof| proof.as_bytes() == stored))
 }
 
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
@@ -153,21 +146,54 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+// The helper has no asynchronous I/O consumer. Ignore the lease-break signal
+// and inspect the lease on this descriptor before unlinking. Closing it
+// releases any waiting opener, including on the preservation path.
+fn exclusive_lease(file: &File) -> io::Result<()> {
+    // SAFETY: SIG_IGN is a valid signal disposition, and fcntl takes an integer lock type.
+    unsafe {
+        if libc::signal(libc::SIGIO, libc::SIG_IGN) == libc::SIG_ERR
+            || libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub fn remove_generated(path: &PyPath) -> Result<(), Error> {
-    if !verified(path.path(), path.name()) {
+    let Ok(file) = open_image(path.path()) else {
+        return Ok(());
+    };
+    // Take the lease before moving the only public name. Existing opens
+    // (including writable mappings) and files with other names stay put.
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || exclusive_lease(&file).is_err()
+        || !verified(&file, path.name())
+    {
         return Ok(());
     }
-    // Take the directory entry before the final check. A replacement at its
-    // public name after this point belongs to its writer.
     let scratch = Scratch::new(path.parent().path())?;
     let held = scratch.0.join("held");
     match rename_new(path.path(), &held) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     }
-    if verified(&held, path.name()) {
+    // Prove the isolated entry is the inode we verified, and that the lease
+    // held continuously across validation and removal of its public name.
+    // Linux reports the target lease as soon as any opener requests a break.
+    if fs::symlink_metadata(&held).is_ok_and(|held_meta| {
+        held_meta.dev() == meta.dev() && held_meta.ino() == meta.ino() && held_meta.nlink() == 1
+    })
+        // SAFETY: fcntl queries the still-open descriptor without a third argument.
+        && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) } == libc::F_WRLCK
+    {
         fs::remove_file(&held)?;
-    } else if let Err(error) = rename_new(&held, path.path()) {
+        return Ok(());
+    }
+    if let Err(error) = rename_new(&held, path.path()) {
         // Scratch never unlinks held. Keep both files on a restore conflict.
         return Err(Error::Value(format!(
             "Changed image preserved at {}: {error}",
@@ -253,9 +279,9 @@ impl Drop for Scratch {
 
 /// Preserve the legacy source and publish its copy only at an unused name.
 pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
-    let source = open_image(from.path())?;
+    let mut source = open_image(from.path())?;
     let meta = source.metadata()?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() > IMAGE_LIMIT {
         return Ok(());
     }
     let scratch = Scratch::new(to.parent().path())?;
@@ -265,7 +291,12 @@ pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
         .create_new(true)
         .mode(0o600)
         .open(&temp)?;
-    io::copy(&mut source.take(meta.len()), &mut file)?;
+    // A source that grew or shrank since stat must not publish a prefix.
+    if io::copy(&mut (&mut source).take(meta.len()), &mut file)? != meta.len()
+        || source.read(&mut [0])? != 0
+    {
+        return Ok(());
+    }
     file.sync_all()?;
     match rename_new(&temp, to.path()) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -299,7 +330,7 @@ pub fn normalize_image(source: &PyPath, key: &str, role: &str) -> Result<PyPath,
         return Ok(source.clone());
     }
     let destination = images.join(&format!("{key}-{role}-{digest}.png"));
-    if verified(destination.path(), destination.name()) {
+    if open_image(destination.path()).is_ok_and(|file| verified(&file, destination.name())) {
         return Ok(destination);
     }
     let policy = policy().filter(|p| fs::metadata(p).is_ok_and(|m| m.is_file()));
@@ -366,8 +397,11 @@ pub fn normalize_image(source: &PyPath, key: &str, role: &str) -> Result<PyPath,
     let normalized = read_image(&file)?;
     png_dimensions(&normalized)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // Only publish images this filesystem lets us identify and clean up.
     mark_generated(&file, destination.name(), &normalized)?;
+    exclusive_lease(&file)?;
     file.sync_all()?;
+    drop(file);
     match rename_new(&output, destination.path()) {
         // A legacy cache entry (or a competing conversion) is usable if the
         // bytes agree. Never claim or overwrite the file in that case.
@@ -390,6 +424,13 @@ pub fn normalize_image(source: &PyPath, key: &str, role: &str) -> Result<PyPath,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_receipts_fail_before_publication() {
+        // This thread owns its procfs entry, but procfs cannot store user xattrs.
+        let file = File::open("/proc/thread-self/comm").unwrap();
+        assert!(mark_generated(&file, b"image.png", b"png").is_err());
+    }
 
     #[test]
     fn names() {

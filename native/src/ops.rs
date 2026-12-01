@@ -187,6 +187,11 @@ fn normalize_entry(entry: &mut Map<String, Value>, copies: Option<&Value>) -> Re
                 entry.insert(role.into(), Value::String(uri));
             }
             // Failed optional images retain text and actions, never the unsafe original.
+            Err(Error::Os(error)) if error.kind() == io::ErrorKind::Unsupported => {
+                eprintln!(
+                    "foamy.notifications: {role} rejected: image cache operation unsupported"
+                );
+            }
             Err(error) => eprintln!("foamy.notifications: {role} rejected: {}", error.kind()),
         }
     }

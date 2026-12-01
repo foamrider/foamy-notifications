@@ -732,6 +732,21 @@ class HelperTest(unittest.TestCase):
         self.assertEqual((old / "images/900-2-image").read_bytes(), b"legacy")
         self.assertEqual(self.box.saved("900-2", history=True)["image"], moved.as_uri())
 
+    def test_migration_copies_only_complete_images_within_the_limit(self):
+        old = self.box.state / "omarchy/notifications/images"
+        old.mkdir(parents=True)
+        limit = 5 * 1024 * 1024
+        accepted = old / "1-1-image"
+        rejected = old / "2-1-image"
+        for path, size in [(accepted, limit), (rejected, limit + 1)]:
+            with path.open("wb") as source:
+                source.seek(size - 1)
+                source.write(b"Z")
+        self.box.ok("migrate")
+        self.assertEqual((self.box.images / accepted.name).read_bytes(), accepted.read_bytes())
+        self.assertEqual(rejected.stat().st_size, limit + 1)
+        self.assertFalse((self.box.images / rejected.name).exists())
+
     def test_image_uris_match_the_card_prefix_for_any_state_path(self):
         # The card shows a converted image only under the prefix that
         # NotificationLogic.normalizedImage builds from Service's imagesDir.

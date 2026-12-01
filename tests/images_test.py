@@ -123,6 +123,15 @@ class Images(unittest.TestCase):
         self.assertEqual(dimensions(replaced), (24, 16))
         self.assertEqual(dimensions(identical_copy), (60, 40))
 
+    def test_cleanup_preserves_an_owned_image_with_an_open_writer(self):
+        picture = self.normalize(self.image())
+        with picture.open("r+b") as writer:
+            self.box.ok("delete", {"key": "1000-1"})
+            writer.seek(0)
+            writer.write(b"saved edit")
+            writer.truncate()
+        self.assertEqual(picture.read_bytes(), b"saved edit")
+
     def test_normalization_and_deletion_preserve_modified_outputs(self):
         source = self.image("source.jpg")
         modified = self.normalize(source)
