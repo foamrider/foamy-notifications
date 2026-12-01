@@ -464,7 +464,16 @@ fn rewrite(
         if let Some(path) = local_image(value)
             && path.parent() == *old_images
         {
-            let uri = new_images.join_bytes(path.name()).as_uri()?;
+            let target = new_images.join_bytes(path.name());
+            // An optional legacy image can be missing or rejected by the copy limit.
+            let uri = match fs::symlink_metadata(target.path()) {
+                Ok(meta) if meta.is_file() && meta.len() <= crate::images::IMAGE_LIMIT => {
+                    target.as_uri()?
+                }
+                Ok(_) => String::new(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(err) => return Err(err.into()),
+            };
             row.insert(role.into(), Value::String(uri));
         }
     }

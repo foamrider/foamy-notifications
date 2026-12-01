@@ -742,7 +742,14 @@ class HelperTest(unittest.TestCase):
             with path.open("wb") as source:
                 source.seek(size - 1)
                 source.write(b"Z")
+        history = old.parent / "history"
+        history.mkdir()
+        for path in [accepted, rejected]:
+            key = path.name.removesuffix("-image")
+            (history / (key + ".json")).write_text(json.dumps({"image": path.as_uri(), "summary": key}))
         self.box.ok("migrate")
+        self.assertEqual(self.box.saved("1-1", history=True)["image"], (self.box.images / accepted.name).as_uri())
+        self.assertEqual(self.box.saved("2-1", history=True), {"summary": "2-1", "image": ""})
         self.assertEqual((self.box.images / accepted.name).read_bytes(), accepted.read_bytes())
         self.assertEqual(rejected.stat().st_size, limit + 1)
         self.assertFalse((self.box.images / rejected.name).exists())
