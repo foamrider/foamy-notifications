@@ -1892,25 +1892,30 @@ Item {
   }
 
   function clearHistory() {
-    var keys = Object.keys(liveKeys).map(function (id) {
-      return liveKeys[id]
+    // Pending silenced writes can acquire a sender action before the clear runs.
+    // Leave those writes in order so a refused or failed clear loses no history.
+    var keys = new Set(Object.keys(retainedHistory))
+    if (runningJob && runningJob.historyWrite)
+      keys.add(runningJob.writeKey)
+    popupFileQueue.forEach(function (job) {
+      if (job.historyWrite)
+        keys.add(job.writeKey)
     })
-    // Cancelling first frees the room the clear needs: each cancelled write
-    // holds a slot and more bytes than the clear, so a clear that cancelled
-    // any write is never refused.
-    cancelPendingWrites(keys, true)
-    // A refused clear leaves the center's actions and the deferred archives
-    // as they were.
-    if (!enqueueHelperJob("clear", {}))
-      return false
-    Object.keys(retainedHistory).forEach(function (key) {
-      service.releaseHistoryAction(key)
+    // deferMove replaces the map, so this snapshot excludes later arrivals.
+    var moves = deferredMoves
+    return enqueueHelperJob("clear", {}, function (ok) {
+      if (!ok)
+        return
+      service.deleteDeferredArchives(function (key) {
+        return moves[key] === "archive"
+      })
+      keys.forEach(function (key) {
+        if (service.retainedHistory[key])
+          service.releaseHistoryAction(key)
+      })
+      // A sender update while the clear was pending must not recreate its row.
+      service.cancelPendingWrites(Array.from(keys), true)
     })
-    // A deferred archive would run after the clear and refill history.
-    deleteDeferredArchives(function () {
-      return true
-    })
-    return true
   }
 
   // Deferred archives (refused by a full queue) run once the queue drains, so

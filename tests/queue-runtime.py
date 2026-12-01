@@ -312,9 +312,10 @@ try:
     assert first["queuedJobs"] == second["queuedJobs"] == 64, (first, second)
     assert second["queuedBytes"] <= 786432 and second["tracked"] <= 65, second
     assert "queue is full" in second["lastError"], second
-    # Clearing cancels pending DND callbacks; the one running write precedes durable clearing.
-    ipc("notifications", "clear")
-    wait(lambda: state()["queuedJobs"] == 1 and state()["tracked"] <= 1, "cancelled DND callbacks release")
+    # A stalled clear leaves the accepted DND writes and their senders intact.
+    assert ipc("notifications", "clear") == "ok"
+    queued = state()
+    assert queued["queuedJobs"] == second["queuedJobs"] + 1 and queued["tracked"] == second["tracked"], queued
     stall.unlink()
     wait(lambda: not state()["busy"] and state()["tracked"] == 0, "clear drains without catch-up retries")
     assert not list((base / "state/foamy-notifications/history").glob("*.json"))

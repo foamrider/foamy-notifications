@@ -438,18 +438,10 @@ pub fn sweep(_data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error
         let entry = entry?;
         let name = std::os::unix::ffi::OsStrExt::as_bytes(entry.file_name().as_os_str()).to_vec();
         let path = images.join_bytes(&name);
-        if name.ends_with(b".tmp") || name.starts_with(b".foamy-") {
-            if is_dir(&path) {
-                // Like shutil.rmtree(ignore_errors=True): a symlink is left alone.
-                if !is_symlink(&path) {
-                    let _ = fs::remove_dir_all(path.path());
-                }
-            } else {
-                remove_missing_ok(&path)?;
-            }
-            continue;
-        }
-        if let Some(key) = sweepable(&name)
+        // A scratch name cannot establish who owns its current contents.
+        // Only consider orphan notification images; never traverse scratch trees.
+        if entry.file_type()?.is_file()
+            && let Some(key) = sweepable(&name)
             && !exists(&popups()?.join(&format!("{key}.json")))
             && !exists(&history()?.join(&format!("{key}.json")))
         {

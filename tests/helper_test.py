@@ -699,9 +699,22 @@ class HelperTest(unittest.TestCase):
         (self.box.images / ".foamy-image-dir").mkdir()
         (self.box.images / ".foamy-image-dir/input").write_bytes(b"x")
         self.box.ok("sweep", {})
+        self.assertEqual((self.box.images / ".foamy-image-dir/input").read_bytes(), b"x")
+        for name in ["leftover.tmp", ".foamy-x"]:
+            self.assertEqual((self.box.images / name).read_bytes(), b"x")
         self.assertEqual(
             sorted(p.name for p in self.box.images.iterdir()),
-            ["1-1-extra", "2-2-extra", "4-4-extra", "50-5-appIcon-ab.png", "50-5-image", "keep.txt"],
+            [
+                ".foamy-image-dir",
+                ".foamy-x",
+                "1-1-extra",
+                "2-2-extra",
+                "4-4-extra",
+                "50-5-appIcon-ab.png",
+                "50-5-image",
+                "keep.txt",
+                "leftover.tmp",
+            ],
         )
 
     def test_migration_moves_legacy_unhashed_image_copies(self):

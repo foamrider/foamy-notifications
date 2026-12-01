@@ -11,7 +11,7 @@ function load(state, name) {
   vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), state)
 }
 function fixture() {
-  const state = vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"), popupFileQueue:[], helper:'/helper', lastError:'', helperUnavailable:false,
+  const state = vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"), popupFileQueue:[], helper:'/helper', lastError:'', helperUnavailable:false, runningJob:null,
     FoamyNative:require('../kit/node-loader.cjs').load('FoamyNative'),
     console:{warn(){}}, runNextPopupFileJob(){}})
   state.service = state
@@ -274,46 +274,50 @@ test('live-source and compositor backlogs reject new native objects without exte
   assert.equal(errors.length,2)
 })
 
-test('a history clear turns deferred archives into deletes so they cannot refill history', () => {
-  const s = fixture()
-  load(s, 'deleteDeferredArchives')
-  s.deferredMoves = {'1-1':'archive','2-2':'delete','300-3':'archive'}
-  s.deleteDeferredArchives(key => Number(key.split('-')[0]) <= 100)
-  assert.deepEqual({...s.deferredMoves}, {'1-1':'delete','2-2':'delete','300-3':'archive'})
-  // The real clear converts every deferred archive and queues the clear.
-  s.liveKeys = {}; s.retainedHistory = {}; s.releaseHistoryAction = () => {}
-  load(s, 'clearHistory')
-  s.deferredMoves = {'4-4':'archive','5-5':'delete'}
-  assert.equal(s.clearHistory(), true)
-  assert.deepEqual({...s.deferredMoves}, {'4-4':'delete','5-5':'delete'})
-  assert.equal(s.popupFileQueue[s.popupFileQueue.length - 1].op, 'clear')
-})
-
-test('a history clear the queue refuses changes nothing; once it has room the clear does all of it', () => {
-  const s = fixture()
-  let dismissed = 0, cancelled = 0
-  s.centerActionsChanged = () => {}
-  s.liveKeys = {1:'1000-1'}; s.liveRefs = {1:{tracked:true, dismiss() { dismissed++ }}}
-  s.retainedHistory = {'1000-1':{originalId:1, timestamp:1000}}
-  s.deferredMoves = {'2000-2':'archive'}
-  for (const name of ['deleteDeferredArchives', 'releaseHistoryAction', 'clearHistory']) load(s, name)
-  // A sender flood fills the queue with jobs a clear cannot cancel.
-  for (let i = 0; i < s.popupQueueLimit; i++) s.enqueueHelperJob('delete', {key:'9-' + i})
-  assert.equal(s.clearHistory(), false)
-  assert.deepEqual(Object.keys(s.retainedHistory), ['1000-1'], 'the center lost an action')
-  assert.equal(dismissed, 0)
-  assert.deepEqual({...s.deferredMoves}, {'2000-2':'archive'})
-  // A silenced notification's history write waits in the last slot: the clear
-  // cancels it, which makes the room the clear needs.
-  s.popupFileQueue = s.popupFileQueue.slice(0, -1)
-  s.put('{}', '1000-1', ok => { if (!ok) cancelled++ }, true)
-  assert.equal(s.clearHistory(), true)
-  assert.equal(cancelled, 1)
-  assert.equal(s.popupFileQueue.filter(job => job.historyWrite).length, 0)
-  assert.deepEqual(Object.keys(s.retainedHistory), [])
-  assert.equal(dismissed, 1)
-  assert.deepEqual({...s.deferredMoves}, {'2000-2':'delete'})
-  assert.equal(s.popupFileQueue[s.popupFileQueue.length - 1].op, 'clear')
+test('clear preserves actions, queued writes and deferred archives until the helper succeeds', () => {
+  for (const ok of [false, true]) {
+    const s = fixture()
+    const sent = withHelper(s), dismissed = []
+    s.centerActionsChanged = () => {}
+    s.liveKeys = {}; s.liveRefs = {}; s.retainedHistory = {}
+    function retain(id, key) {
+      s.liveKeys[id] = key
+      s.liveRefs[id] = {tracked:true, dismiss() { dismissed.push(key) }}
+      s.retainedHistory[key] = {originalId:id}
+    }
+    for (const name of ['deferMove', 'deleteDeferredArchives', 'releaseHistoryAction', 'clearHistory']) load(s, name)
+    retain(1, '1000-1')
+    s.enqueueHistoryRead()
+    let wrote = false
+    s.put('{}', '2000-2', saved => { wrote = saved; if (saved) retain(2, '2000-2') }, true)
+    s.deferMove('1000-1', 'archive')
+    const queued = s.popupFileQueue
+    for (let i = queued.length; i < s.popupQueueLimit; i++)
+      s.enqueueHelperJob('delete', {key:'9-' + i})
+    assert.equal(s.clearHistory(), false)
+    assert.deepEqual(dismissed, [])
+    assert.equal(s.deferredMoves['1000-1'], 'archive')
+    s.popupFileQueue = queued
+    assert.equal(s.clearHistory(), true)
+    assert.deepEqual(dismissed, [])
+    s.helperReplied(JSON.stringify({id:sent[0].id, ok:true}))
+    assert.equal(sent[1].op, 'write')
+    s.helperReplied(JSON.stringify({id:sent[1].id, ok:true}))
+    assert.equal(wrote, true)
+    assert.equal(sent[2].op, 'clear')
+    retain(3, '3000-3')
+    s.deferMove('3000-3', 'archive')
+    s.helperReplied(JSON.stringify({id:sent[2].id, ok}))
+    assert.deepEqual(dismissed.sort(), ok ? ['1000-1', '2000-2'] : [])
+    assert.deepEqual(Object.keys(s.retainedHistory).sort(), ok ? ['3000-3'] : ['1000-1','2000-2','3000-3'])
+    assert.equal(sent[3].op, 'archive')
+    assert.deepEqual(sent[3].data.keys, ok ? ['3000-3'] : ['1000-1','3000-3'])
+    s.helperReplied(JSON.stringify({id:sent[3].id, ok:true}))
+    if (ok) {
+      assert.equal(sent[4].op, 'delete')
+      assert.deepEqual(sent[4].data.keys, ['1000-1'])
+    } else assert.equal(sent.length, 4)
+  }
 })
 
 test('refused moves run as one archive and one delete batch once the queue drains', () => {

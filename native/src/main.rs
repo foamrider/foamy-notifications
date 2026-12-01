@@ -58,7 +58,7 @@
 //! - `drop {before: int ≥ 0}` drops every popup and history key with a
 //!   timestamp ≤ `before`; `drop {keys ≤ 100}` drops those keys (files and
 //!   images).
-//! - `sweep {}`: removes `images/*.tmp`, `images/.foamy-*` and image files
+//! - `sweep {}`: removes orphan notification image files
 //!   of keys that have neither a popup nor a history file.
 //! - `migrate {}`: once (marker `.migrated-from-omarchy-notifications`),
 //!   moves Foamy's 4.0 files from `$XDG_STATE_HOME/omarchy/notifications`
