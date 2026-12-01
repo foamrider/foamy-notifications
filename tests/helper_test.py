@@ -732,6 +732,23 @@ class HelperTest(unittest.TestCase):
         self.assertEqual((old / "images/900-2-image").read_bytes(), b"legacy")
         self.assertEqual(self.box.saved("900-2", history=True)["image"], moved.as_uri())
 
+    def test_migration_keeps_text_when_the_legacy_image_directory_is_unreadable(self):
+        old = self.box.state / "omarchy/notifications"
+        images = old / "images"
+        images.mkdir(parents=True)
+        source = images / "1-1-image"
+        source.write_bytes(b"original")
+        history = old / "history"
+        history.mkdir()
+        (history / "1-1.json").write_text(json.dumps({"summary": "readable text", "image": source.as_uri()}))
+        images.chmod(0)
+        try:
+            self.box.ok("migrate")
+            self.assertEqual(self.box.saved("1-1", history=True), {"summary": "readable text", "image": ""})
+        finally:
+            images.chmod(0o700)
+        self.assertEqual(source.read_bytes(), b"original")
+
     def test_migration_copies_only_complete_images_within_the_limit(self):
         old = self.box.state / "omarchy/notifications/images"
         old.mkdir(parents=True)
@@ -744,12 +761,18 @@ class HelperTest(unittest.TestCase):
                 source.write(b"Z")
         history = old.parent / "history"
         history.mkdir()
-        for path in [accepted, rejected]:
+        unreadable = old / "4-1-image"
+        unreadable.write_bytes(b"unavailable")
+        unreadable.chmod(0)
+        for path in [accepted, rejected, unreadable]:
             key = path.name.removesuffix("-image")
             (history / (key + ".json")).write_text(json.dumps({"image": path.as_uri(), "summary": key}))
         invalid = {"summary": "still readable", "timestamp": 3, "originalId": 1, "image": (old / ("x" * 256)).as_uri()}
         (history / "3-1.json").write_text(json.dumps(invalid))
         self.box.ok("migrate")
+        self.assertEqual(self.box.saved("4-1", history=True), {"image": "", "summary": "4-1"})
+        self.assertTrue(unreadable.is_file())
+        self.assertFalse((self.box.images / unreadable.name).exists())
         self.assertEqual(self.box.saved("3-1", history=True), {**invalid, "image": ""})
         self.assertEqual(self.box.saved("1-1", history=True)["image"], (self.box.images / accepted.name).as_uri())
         self.assertEqual(self.box.saved("2-1", history=True), {"summary": "2-1", "image": ""})

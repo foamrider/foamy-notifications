@@ -279,9 +279,20 @@ impl Drop for Scratch {
 
 /// Preserve the legacy source and publish its copy only at an unused name.
 pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
-    let mut source = open_image(from.path())?;
-    let meta = source.metadata()?;
+    // Source images are optional. A failed destination write still fails the migration.
+    let Ok(source) = open_image(from.path()) else {
+        return Ok(());
+    };
+    let Ok(meta) = source.metadata() else {
+        return Ok(());
+    };
     if !meta.is_file() || meta.len() > IMAGE_LIMIT {
+        return Ok(());
+    }
+    let mut data = Vec::new();
+    if source.take(meta.len() + 1).read_to_end(&mut data).is_err()
+        || data.len() as u64 != meta.len()
+    {
         return Ok(());
     }
     let scratch = Scratch::new(to.parent().path())?;
@@ -291,12 +302,7 @@ pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
         .create_new(true)
         .mode(0o600)
         .open(&temp)?;
-    // A source that grew or shrank since stat must not publish a prefix.
-    if io::copy(&mut (&mut source).take(meta.len()), &mut file)? != meta.len()
-        || source.read(&mut [0])? != 0
-    {
-        return Ok(());
-    }
+    file.write_all(&data)?;
     file.sync_all()?;
     match rename_new(&temp, to.path()) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),

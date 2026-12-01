@@ -518,10 +518,13 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
     let old = state_home.join("omarchy").join("notifications");
     let (old_images, new_images) = (old.join("images"), images()?);
     let mut moved = 0;
-    if is_dir(&old_images) && !is_symlink(&old_images) {
-        for entry in fs::read_dir(old_images.path())? {
+    // Legacy images are optional even when their source directory cannot be listed.
+    if !is_symlink(&old_images)
+        && let Ok(entries) = fs::read_dir(old_images.path())
+    {
+        for entry in entries.flatten() {
             let name =
-                std::os::unix::ffi::OsStrExt::as_bytes(entry?.file_name().as_os_str()).to_vec();
+                std::os::unix::ffi::OsStrExt::as_bytes(entry.file_name().as_os_str()).to_vec();
             let path = old_images.join_bytes(&name);
             let target = new_images.join_bytes(&name);
             // Hashed PNGs and the older unhashed `<key>-<role>` copies (normalized on first read).
