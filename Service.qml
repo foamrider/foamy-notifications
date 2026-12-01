@@ -2130,10 +2130,8 @@ Item {
     printErrors: false
     onLoaded: service.loadSettings(text())
     onLoadFailed: function (error) {
-      // A failed row may leave valid settings, but a failed settings import must remain retryable.
-      if (service.migrationState === "complete" && error === FileViewError.FileNotFound)
-        service.loadSettings("")
-      else if (path && error !== FileViewError.FileNotFound)
+      // Migration creates first-use settings. A later failed read must never enable writes.
+      if (path && (service.migrationState === "complete" || error !== FileViewError.FileNotFound))
         service.reportPersistenceError("Could not read notification settings")
     }
   }
@@ -2160,8 +2158,10 @@ Item {
     if (service.settingsLoaded || service.migrationState === "pending")
       return
     var parsed = NotificationLogic.parseSettings(raw)
-    if (parsed.error)
-      console.warn("notifications: settings parse failed:", parsed.errorMessage || "")
+    if (parsed.error) {
+      service.reportPersistenceError("Could not read notification settings")
+      return
+    }
 
     if (parsed.dnd !== null) {
       service._hydrating = true
@@ -2169,11 +2169,7 @@ Item {
       service._hydrating = false
     }
 
-    try {
-      service.snoozes = Features.quietState(JSON.parse(raw).snoozes, Date.now())
-    } catch (e) {
-      service.snoozes = ({})
-    }
+    service.snoozes = Features.quietState(parsed.snoozes, Date.now())
     service.settingsLoaded = true
     // Versions before the history moved into its own directory kept every
     // notification in here. Rewrite once so that dead payload doesn't sit in
@@ -2210,7 +2206,7 @@ Item {
     })
   }
 
-  Component.onDestruction: if (settingsLoaded)
+  Component.onDestruction: if (settingsSaveTimer.running)
     flushSettings()
 
   // ---------------------------------------------------- IPC

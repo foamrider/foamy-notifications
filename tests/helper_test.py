@@ -773,6 +773,28 @@ class HelperTest(unittest.TestCase):
                 self.assertEqual(json.loads(state.read_text()), settings)
                 self.assertTrue(link.is_symlink())
 
+    def test_completed_migration_checks_destination_and_marker(self):
+        self.box.ok("migrate")
+        marker = self.box.base / ".migrated-from-omarchy-notifications"
+        state = self.box.base / "state.json"
+        target = self.box.root / "managed-state"
+        state.unlink()
+        state.symlink_to(target)
+        self.assertNotEqual(self.box.run("migrate", {}).returncode, 0)
+        self.assertTrue(marker.is_file())
+        self.assertTrue(state.is_symlink())
+        target.write_text('{"dnd": true}')
+        self.assertFalse(json.loads(self.box.ok("migrate"))["migrated"])
+        self.assertEqual(target.read_text(), '{"dnd": true}')
+
+        state.unlink()
+        self.assertFalse(json.loads(self.box.ok("migrate"))["migrated"])
+        self.assertEqual(json.loads(state.read_text()), {"version": 5, "dnd": False, "snoozes": {}})
+        marker.unlink()
+        marker.symlink_to(self.box.root / "unavailable-marker")
+        self.assertNotEqual(self.box.run("migrate", {}).returncode, 0)
+        self.assertTrue(marker.is_symlink())
+
     def test_migration_retries_a_failed_row_write_and_keeps_invalid_sources(self):
         old = self.box.state / "omarchy/notifications/history"
         old.mkdir(parents=True)

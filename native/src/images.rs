@@ -295,6 +295,12 @@ pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
     {
         return Ok(());
     }
+    publish_new(to, &data)?;
+    Ok(())
+}
+
+/// Publish complete bytes without replacing a file or link that appeared concurrently.
+pub fn publish_new(to: &PyPath, data: &[u8]) -> Result<bool, Error> {
     let scratch = Scratch::new(to.parent().path())?;
     let temp = scratch.0.join("input");
     let mut file = File::options()
@@ -302,11 +308,15 @@ pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
         .create_new(true)
         .mode(0o600)
         .open(&temp)?;
-    file.write_all(&data)?;
+    file.write_all(data)?;
     file.sync_all()?;
     match rename_new(&temp, to.path()) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        result => Ok(result?),
+        Ok(()) => {
+            File::open(to.parent().path())?.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 

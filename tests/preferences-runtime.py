@@ -54,11 +54,19 @@ ShellRoot {
    return true
   }
  }
- Plugin.Service { id: notifications; shell: fakeShell }
+ Loader { id: loader; sourceComponent: Component { Plugin.Service { shell: fakeShell } } }
+ property var notifications: loader.item
+ Timer { id: settle; interval: 350 }
+
  IpcHandler { target: "preferences-test"
   function refuse(on: bool): void { fakeShell.refuse = on }
   function detach(): void { notifications.shell = null }
-  function storeReady(): bool { return notifications.storeReady }
+  function storeReady(): bool { return notifications !== null && notifications.storeReady }
+  function enableService(on: bool): void { loader.active = on }
+  function beginSettle(): void { settle.restart() }
+  function settled(): bool { return !settle.running }
+  function lastError(): string { return notifications.lastError }
+
   function writes(): int { return fakeShell.writes }
   // omarchy-shell calls the service's peer IPC still has in flight (its "running" count).
   function peerCalls(): int {
@@ -162,6 +170,20 @@ def save(key, value):
     return preferences()["saveError"]
 
 
+def edit_and_unload():
+    ipc("notifications", "setDnd", "on")
+    ipc("notifications", "snoozeAll", "15")
+    # Let the service's 200 ms debounce expire before exercising QML destruction.
+    ipc("preferences-test", "beginSettle")
+    wait(lambda: ipc("preferences-test", "settled") == "true")
+    ipc("preferences-test", "enableService", "false")
+
+
+def enable_service():
+    ipc("preferences-test", "enableService", "true")
+    wait(lambda: ipc("preferences-test", "storeReady") == "true")
+
+
 try:
     # A failed settings migration must not let snoozing in this session create a default state file.
     legacy = Path(env["XDG_STATE_HOME"]) / "omarchy/notifications.json"
@@ -171,7 +193,7 @@ try:
     proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
     wait(lambda: ipc("preferences-test", "storeReady") == "true")
-    ipc("notifications", "snoozeAll", "15")
+    edit_and_unload()
     proc.stop()
     proc = None
     state = Path(env["XDG_STATE_HOME"]) / "foamy-notifications/state.json"
@@ -181,6 +203,30 @@ try:
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
     wait(lambda: ipc("notifications", "dndState") == "on", label="restored legacy DND")
     assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
+    ipc("preferences-test", "enableService", "false")
+    original = state.read_bytes()
+    managed = base / "managed-state.json"
+    state.unlink()
+    state.symlink_to(managed)
+    enable_service()
+    managed.write_bytes(original)
+    edit_and_unload()
+    assert state.is_symlink() and managed.read_bytes() == original, "overwrote settings that became available later"
+    for invalid in [b"{bad json", b"[]", b""]:
+        managed.write_bytes(invalid)
+        enable_service()
+        wait(lambda: ipc("preferences-test", "lastError") == "Could not read notification settings")
+        edit_and_unload()
+        assert managed.read_bytes() == invalid, "replaced unreadable settings"
+    managed.write_bytes(original)
+    enable_service()
+    wait(lambda: ipc("notifications", "dndState") == "on", label="restored linked DND")
+    assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
+    # A user edit immediately before unload must still reach the linked file.
+    ipc("notifications", "setDnd", "off")
+    ipc("preferences-test", "enableService", "false")
+    wait(lambda: json.loads(managed.read_text())["dnd"] is False, label="saved pending DND change on unload")
+    enable_service()
     wait(lambda: preferences()["settings"]["normalTimeoutSec"] == 8)
     assert preferences()["settings"]["compact"] is True, "read the XDG_CONFIG_HOME decoy"
     # The full raw entry is written: unknown keys stay, defaults are not filled in.

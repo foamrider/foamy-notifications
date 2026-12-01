@@ -365,18 +365,18 @@ function historyEntry(value, normalUrgency) {
 // file; their presence is reported so the service can rewrite the file
 // without the dead payload.
 function parseSettings(raw) {
-  var text = String(raw || "").trim()
-  if (!text) return { error: false, dnd: null, legacy: false }
-
   try {
-    var parsed = JSON.parse(text)
+    var parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+      return { error: true }
     return {
       error: false,
-      dnd: parsed && typeof parsed.dnd === "boolean" ? parsed.dnd : null,
-      legacy: !!(parsed && (parsed.pending || parsed.past || parsed.entries))
+      dnd: typeof parsed.dnd === "boolean" ? parsed.dnd : null,
+      snoozes: parsed.snoozes,
+      legacy: !!(parsed.pending || parsed.past || parsed.entries)
     }
   } catch (e) {
-    return { error: true, errorMessage: String(e), dnd: null, legacy: false }
+    return { error: true }
   }
 }
 

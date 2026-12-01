@@ -7,7 +7,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use serde_json::{Map, Value, json};
 
-use crate::images::{copy_legacy, image_name, legacy_name, normalize_image, remove_generated};
+use crate::images::{
+    copy_legacy, image_name, legacy_name, normalize_image, publish_new, remove_generated,
+};
 use crate::paths::{self, PyPath, local_image};
 use crate::pyjson::{self, py_eq, py_str, truthy};
 use crate::{Error, LIMIT, atomic, get, is_key, iterate, list_dir, mkdir_p, remove_missing_ok};
@@ -546,33 +548,43 @@ fn legacy_settings(path: &PyPath) -> Result<Option<Value>, Error> {
 pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Error> {
     private_dirs()?;
     let base = paths::base()?;
-    if exists(&base.join(MARKER)) {
-        out.extend_from_slice(&line(&json!({"migrated": false})));
-        return Ok(());
-    }
+    let state = base.join("state.json");
+    let migrated = settings_entry_exists(&base.join(MARKER))?;
     let state_home = paths::state_home()?;
     let old = state_home.join("omarchy").join("notifications");
-    // The service starts even if a row needs a later retry. Preserve its settings first.
-    let state = base.join("state.json");
+    // Prepare settings before history. A completed migration never imports old values again.
     if !settings_entry_exists(&state)? {
         let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
-        match legacy_settings(&state_home.join("omarchy").join("notifications.json"))? {
-            Some(Value::Object(legacy)) => {
-                carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
-                if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
-                    carried["snoozes"] = snoozes.clone();
+        if !migrated {
+            match legacy_settings(&state_home.join("omarchy").join("notifications.json"))? {
+                Some(Value::Object(legacy)) => {
+                    carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
+                    if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
+                        carried["snoozes"] = snoozes.clone();
+                    }
                 }
-            }
-            None => {
-                if let Some(quiet) = legacy_settings(&old.join("quiet.json"))? {
-                    carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
+                None => {
+                    if let Some(quiet) = legacy_settings(&old.join("quiet.json"))? {
+                        let quiet = quiet.as_object().ok_or_else(|| {
+                            Error::Value("Invalid legacy notification settings".into())
+                        })?;
+                        carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
+                    }
                 }
+                Some(_) => return Err(Error::Value("Invalid legacy notification settings".into())),
             }
-            Some(_) => return Err(Error::Value("Invalid legacy notification settings".into())),
         }
         let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
         text.push(b'\n');
-        atomic(&state, &text)?;
+        if !publish_new(&state, &text)? && !settings_entry_exists(&state)? {
+            return Err(Error::Value(
+                "Notification settings changed during migration".into(),
+            ));
+        }
+    }
+    if migrated {
+        out.extend_from_slice(&line(&json!({"migrated": false})));
+        return Ok(());
     }
     let (old_images, new_images) = (old.join("images"), images()?);
     let mut moved = 0;
