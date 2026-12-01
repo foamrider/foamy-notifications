@@ -46,8 +46,7 @@ Item {
   readonly property string imagesDir: stateDir + "images/"
   // Keys handled here (clicked/acted on), newest last; the center reads it.
   readonly property string handledPath: stateDir + "handled"
-  // True once the one-time migration ran and live popups were restored.
-  property bool stateMigrated: false
+  property string migrationState: "pending"
   property bool storeReady: false
   // Toasts are fixed to the top-right corner. They only clear the omarchy bar
   // when the bar occupies the top or right edge, so left/bottom bars do not
@@ -2125,16 +2124,18 @@ Item {
   FileView {
     id: settingsFile
     // Bound only after the one-time migration has carried DND over.
-    path: service.stateMigrated ? service.settingsPath : ""
+    path: service.migrationState !== "pending" ? service.settingsPath : ""
     watchChanges: false
     atomicWrites: true
     printErrors: false
     onLoaded: service.loadSettings(text())
-    // First-run: the file doesn't exist yet. Without this branch,
-    // `settingsLoaded` stays false forever and `scheduleSettingsSave` becomes
-    // a no-op — so the file is never created and the DND preference vanishes
-    // on shell restart.
-    onLoadFailed: service.loadSettings("")
+    onLoadFailed: function (error) {
+      // A failed row may leave valid settings, but a failed settings import must remain retryable.
+      if (service.migrationState === "complete" && error === FileViewError.FileNotFound)
+        service.loadSettings("")
+      else if (path && error !== FileViewError.FileNotFound)
+        service.reportPersistenceError("Could not read notification settings")
+    }
   }
 
   Timer {
@@ -2156,7 +2157,7 @@ Item {
     // FileView can fire onLoaded more than once during startup — the implicit
     // preload when `path` resolves, plus the explicit `settingsFile.reload()`
     // in Component.onCompleted can both end up calling here.
-    if (service.settingsLoaded || !service.stateMigrated)
+    if (service.settingsLoaded || service.migrationState === "pending")
       return
     var parsed = NotificationLogic.parseSettings(raw)
     if (parsed.error)
@@ -2198,7 +2199,7 @@ Item {
     enqueueHelperJob("migrate", {}, function (ok) {
       if (!ok)
         service.reportPersistenceError("Could not prepare the notification state directory")
-      service.stateMigrated = true
+      service.migrationState = ok ? "complete" : "failed"
       service.sweepOrphanImages()
       service.enqueueHelperJob("read", {}, function (readOk, out) {
         if (readOk)

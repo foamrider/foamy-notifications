@@ -718,6 +718,31 @@ class HelperTest(unittest.TestCase):
             self.assertEqual((self.box.images / name).read_bytes(), b"x")
         self.assertEqual({p.name for p in self.box.images.iterdir()}, preserved | legacy | {".foamy-image-dir"})
 
+    def test_migration_retries_unreadable_quiet_settings(self):
+        old = self.box.state / "omarchy"
+        quiet = old / "notifications/quiet.json"
+        quiet.parent.mkdir(parents=True)
+        primary = old / "notifications.json"
+        marker = self.box.base / ".migrated-from-omarchy-notifications"
+        state = self.box.base / "state.json"
+        quiet.write_text('{"dnd":false}')
+        for source in (primary, quiet):
+            with self.subTest(source=source):
+                source.write_text('{"dnd":true,"snoozes":{"Chat":5}}')
+                source.chmod(0)
+                try:
+                    self.assertNotEqual(self.box.run("migrate", {}).returncode, 0)
+                    self.assertFalse(state.exists())
+                    self.assertFalse(marker.exists())
+                finally:
+                    source.chmod(0o600)
+                self.box.ok("migrate")
+                expected = {"version": 5, "dnd": True, "snoozes": {"Chat": 5} if source == primary else {}}
+                self.assertEqual(json.loads(state.read_text()), expected)
+                state.unlink()
+                marker.unlink()
+                source.unlink()
+
     def test_migration_retries_a_failed_row_write_and_keeps_invalid_sources(self):
         old = self.box.state / "omarchy/notifications/history"
         old.mkdir(parents=True)

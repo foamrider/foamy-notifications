@@ -58,6 +58,7 @@ ShellRoot {
  IpcHandler { target: "preferences-test"
   function refuse(on: bool): void { fakeShell.refuse = on }
   function detach(): void { notifications.shell = null }
+  function storeReady(): bool { return notifications.storeReady }
   function writes(): int { return fakeShell.writes }
   // omarchy-shell calls the service's peer IPC still has in flight (its "running" count).
   function peerCalls(): int {
@@ -162,8 +163,24 @@ def save(key, value):
 
 
 try:
+    # A failed settings migration must not let snoozing in this session create a default state file.
+    legacy = Path(env["XDG_STATE_HOME"]) / "omarchy/notifications.json"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text(json.dumps({"dnd": True, "snoozes": {"app:Chat": int(time.time() * 1000) + 3600000}}))
+    legacy.chmod(0)
     proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
+    wait(lambda: ipc("preferences-test", "storeReady") == "true")
+    ipc("notifications", "snoozeAll", "15")
+    proc.stop()
+    proc = None
+    state = Path(env["XDG_STATE_HOME"]) / "foamy-notifications/state.json"
+    assert not state.exists(), "starting with unreadable legacy settings published defaults"
+    legacy.chmod(0o600)
+    proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
+    wait(lambda: ipc("notifications", "ping") == "ok", 30)
+    wait(lambda: ipc("notifications", "dndState") == "on", label="restored legacy DND")
+    assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
     wait(lambda: preferences()["settings"]["normalTimeoutSec"] == 8)
     assert preferences()["settings"]["compact"] is True, "read the XDG_CONFIG_HOME decoy"
     # The full raw entry is written: unknown keys stay, defaults are not filled in.

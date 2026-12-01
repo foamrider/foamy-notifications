@@ -506,6 +506,22 @@ fn move_row(
     Ok(true)
 }
 
+/// The old combined settings file could include the entire notification history.
+fn legacy_settings(path: &PyPath) -> Result<Option<Value>, Error> {
+    const SETTINGS_LIMIT: usize = 16 << 20;
+    let raw = match read_prefix(path, SETTINGS_LIMIT + 1) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if raw.len() > SETTINGS_LIMIT {
+        return Err(Error::Value(
+            "Legacy notification settings exceed 16 MiB".into(),
+        ));
+    }
+    pyjson::loads_text(&raw).map(Some).map_err(Error::Value)
+}
+
 /// One-time move of the 4.0 layout Foamy used under omarchy/notifications.
 /// Only Foamy's per-file names move; stock files stay.
 pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Error> {
@@ -519,27 +535,21 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
     let old = state_home.join("omarchy").join("notifications");
     // The service starts even if a row needs a later retry. Preserve its settings first.
     let state = base.join("state.json");
-    if !exists(&state) {
+    if !state.path().try_exists()? {
         let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
-        let legacy = fs::read(state_home.join("omarchy").join("notifications.json").path())
-            .map_err(|e| e.to_string())
-            .and_then(|raw| pyjson::loads_text(&raw));
-        match legacy {
-            Ok(Value::Object(legacy)) => {
+        match legacy_settings(&state_home.join("omarchy").join("notifications.json"))? {
+            Some(Value::Object(legacy)) => {
                 carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
                 if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
                     carried["snoozes"] = snoozes.clone();
                 }
             }
-            Ok(_) => {}
-            Err(_) => {
-                if let Ok(quiet) = fs::read(old.join("quiet.json").path())
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| pyjson::loads_text(&raw))
-                {
+            None => {
+                if let Some(quiet) = legacy_settings(&old.join("quiet.json"))? {
                     carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
                 }
             }
+            Some(_) => return Err(Error::Value("Invalid legacy notification settings".into())),
         }
         let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
         text.push(b'\n');
