@@ -63,6 +63,10 @@ ShellRoot {
   function detach(): void { notifications.shell = null }
   function storeReady(): bool { return notifications !== null && notifications.storeReady }
   function enableService(on: bool): void { loader.active = on }
+  function disableDndAndUnload(): void {
+   notifications.setDoNotDisturb(false)
+   loader.active = false
+  }
   function beginSettle(): void { settle.restart() }
   function settled(): bool { return !settle.running }
   function lastError(): string { return notifications.lastError }
@@ -223,8 +227,7 @@ try:
     wait(lambda: ipc("notifications", "dndState") == "on", label="restored linked DND")
     assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
     # A user edit immediately before unload must still reach the linked file.
-    ipc("notifications", "setDnd", "off")
-    ipc("preferences-test", "enableService", "false")
+    ipc("preferences-test", "disableDndAndUnload")
     wait(lambda: json.loads(managed.read_text())["dnd"] is False, label="saved pending DND change on unload")
     enable_service()
     wait(lambda: preferences()["settings"]["normalTimeoutSec"] == 8)
