@@ -506,12 +506,31 @@ fn move_row(
     Ok(true)
 }
 
+/// A missing settings file is normal on first use. A missing link target must be retried.
+fn settings_entry_exists(path: &PyPath) -> io::Result<bool> {
+    for entry in path.path().ancestors() {
+        match fs::symlink_metadata(entry) {
+            Ok(meta) => {
+                if meta.is_symlink() {
+                    fs::metadata(entry)?;
+                }
+                return Ok(entry == path.path());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 /// The old combined settings file could include the entire notification history.
 fn legacy_settings(path: &PyPath) -> Result<Option<Value>, Error> {
     const SETTINGS_LIMIT: usize = 16 << 20;
     let raw = match read_prefix(path, SETTINGS_LIMIT + 1) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !settings_entry_exists(path)? => {
+            return Ok(None);
+        }
         Err(error) => return Err(error.into()),
     };
     if raw.len() > SETTINGS_LIMIT {
@@ -535,7 +554,7 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
     let old = state_home.join("omarchy").join("notifications");
     // The service starts even if a row needs a later retry. Preserve its settings first.
     let state = base.join("state.json");
-    if !state.path().try_exists()? {
+    if !settings_entry_exists(&state)? {
         let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
         match legacy_settings(&state_home.join("omarchy").join("notifications.json"))? {
             Some(Value::Object(legacy)) => {

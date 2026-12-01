@@ -743,6 +743,36 @@ class HelperTest(unittest.TestCase):
                 marker.unlink()
                 source.unlink()
 
+    def test_migration_waits_for_unavailable_settings_links(self):
+        for name in ("primary", "quiet", "parent", "destination"):
+            with self.subTest(name=name):
+                box = Sandbox()
+                self.addCleanup(box.cleanup)
+                old = box.state / "omarchy"
+                state = box.base / "state.json"
+                marker = box.base / ".migrated-from-omarchy-notifications"
+                link = {
+                    "primary": old / "notifications.json",
+                    "quiet": old / "notifications/quiet.json",
+                    "parent": old,
+                    "destination": state,
+                }[name]
+                link.parent.mkdir(parents=True, exist_ok=True)
+                target = box.root / "temporarily-unavailable"
+                link.symlink_to(target)
+                self.assertNotEqual(box.run("migrate", {}).returncode, 0)
+                self.assertFalse(marker.exists())
+                self.assertFalse(state.exists())
+                self.assertTrue(link.is_symlink())
+                if name == "parent":
+                    target.mkdir()
+                    target = target / "notifications.json"
+                settings = {"version": 5, "dnd": True, "snoozes": {} if name == "quiet" else {"Chat": 5}}
+                target.write_text(json.dumps(settings))
+                self.assertTrue(json.loads(box.ok("migrate"))["migrated"])
+                self.assertEqual(json.loads(state.read_text()), settings)
+                self.assertTrue(link.is_symlink())
+
     def test_migration_retries_a_failed_row_write_and_keeps_invalid_sources(self):
         old = self.box.state / "omarchy/notifications/history"
         old.mkdir(parents=True)

@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-notifications-helper`
 
-- `bin/aarch64/foamy-notifications-helper`: sha256 `4ee534cd08886b7d3828b7cc79c7a2ac78b42d88f640d79151dc388c45b2000c`
-- `bin/x86_64/foamy-notifications-helper`: sha256 `2608681ac304bb6a21b613c26687b08dc0910a431d9976f7c1965dcdad9c55f0`
-- `native/native.pin`: source `b3d016334d82d622ece01975f8f24553f75cedee62475b381869163559cbf2a6`, toolchain 1.99.1
+- `bin/aarch64/foamy-notifications-helper`: sha256 `e7ca06594687b9f64e7841a213d48e1bbc39cb4b9bd4844de68275ea7982a40b`
+- `bin/x86_64/foamy-notifications-helper`: sha256 `d4bdee26147081ca1721d35325fdda896944afab9104c0d740aeadfdc517f8c6`
+- `native/native.pin`: source `e38e5c81a980bf1952b6b39ffc8a9f061b82547eaa17c6ae6ac66fba2423ed58`, toolchain 1.99.1
 
 ### Crates linked into `foamy-notifications-helper`
 
