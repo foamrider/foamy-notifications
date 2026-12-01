@@ -2,6 +2,8 @@
 
 import json
 import os
+import resource
+import signal
 import subprocess
 import sys
 import time
@@ -715,6 +717,37 @@ class HelperTest(unittest.TestCase):
         for name in ["leftover.tmp", ".foamy-x"]:
             self.assertEqual((self.box.images / name).read_bytes(), b"x")
         self.assertEqual({p.name for p in self.box.images.iterdir()}, preserved | legacy | {".foamy-image-dir"})
+
+    def test_migration_retries_a_failed_row_write_and_keeps_invalid_sources(self):
+        old = self.box.state / "omarchy/notifications/history"
+        old.mkdir(parents=True)
+        valid = old / "1-1.json"
+        valid.write_text(json.dumps({"summary": "a" * 2048}))
+        invalid = {old / "2-1.json": b"[]", old / "3-1.json": b"x" * (LIMIT + 1)}
+        for path, data in invalid.items():
+            path.write_bytes(data)
+
+        # Leave room for the marker so a swallowed row error would report success.
+        def limit_writes():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+        result = subprocess.run(
+            [*prefix(), "migrate"],
+            input=b"{}",
+            env=self.box.env,
+            cwd=self.box.root,
+            capture_output=True,
+            preexec_fn=limit_writes,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(valid.exists())
+        self.assertFalse((self.box.base / ".migrated-from-omarchy-notifications").exists())
+        self.assertEqual(json.loads(self.box.ok("migrate"))["moved"], 1)
+        self.assertEqual(self.box.saved("1-1", history=True)["summary"], "a" * 2048)
+        for path, data in invalid.items():
+            self.assertEqual(path.read_bytes(), data)
 
     def test_migration_preserves_legacy_unhashed_image_copies(self):
         old = self.box.state / "omarchy/notifications"

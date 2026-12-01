@@ -490,19 +490,20 @@ fn move_row(
     old_images: &PyPath,
     new_images: &PyPath,
 ) -> Result<bool, Error> {
-    let mut moved = false;
-    if !exists(target) {
-        let raw = read_prefix(path, LIMIT + 1)?;
-        if raw.len() <= LIMIT
-            && let Value::Object(mut row) = pyjson::loads(&raw).map_err(Error::Value)?
-        {
-            rewrite(&mut row, old_images, new_images)?;
-            atomic(target, &line(&Value::Object(row)))?;
-            moved = true;
-        }
+    if exists(target) {
+        return Ok(false);
     }
+    let raw = read_prefix(path, LIMIT + 1)?;
+    if raw.len() > LIMIT {
+        return Ok(false);
+    }
+    let Ok(Value::Object(mut row)) = pyjson::loads(&raw) else {
+        return Ok(false);
+    };
+    rewrite(&mut row, old_images, new_images)?;
+    atomic(target, &line(&Value::Object(row)))?;
     remove_missing_ok(path)?;
-    Ok(moved)
+    Ok(true)
 }
 
 /// One-time move of the 4.0 layout Foamy used under omarchy/notifications.
@@ -546,7 +547,7 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
                 continue;
             }
             let target = target_dir.join_bytes(path.name());
-            if let Ok(true) = move_row(&path, &target, &old_images, &new_images) {
+            if move_row(&path, &target, &old_images, &new_images)? {
                 moved += 1;
             }
         }
