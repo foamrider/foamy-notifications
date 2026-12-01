@@ -727,6 +727,9 @@ class HelperTest(unittest.TestCase):
         for path, data in invalid.items():
             path.write_bytes(data)
 
+        legacy = {"dnd": True, "snoozes": {"Chat": 5}}
+        (self.box.state / "omarchy/notifications.json").write_text(json.dumps(legacy))
+
         # Leave room for the marker so a swallowed row error would report success.
         def limit_writes():
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -744,7 +747,13 @@ class HelperTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(valid.exists())
         self.assertFalse((self.box.base / ".migrated-from-omarchy-notifications").exists())
+        state_file = self.box.base / "state.json"
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state, {"version": 5, **legacy})
+        state["snoozes"]["Mail"] = 10
+        state_file.write_text(json.dumps(state))
         self.assertEqual(json.loads(self.box.ok("migrate"))["moved"], 1)
+        self.assertEqual(json.loads(state_file.read_text()), state)
         self.assertEqual(self.box.saved("1-1", history=True)["summary"], "a" * 2048)
         for path, data in invalid.items():
             self.assertEqual(path.read_bytes(), data)

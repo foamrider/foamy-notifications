@@ -517,6 +517,34 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
     }
     let state_home = paths::state_home()?;
     let old = state_home.join("omarchy").join("notifications");
+    // The service starts even if a row needs a later retry. Preserve its settings first.
+    let state = base.join("state.json");
+    if !exists(&state) {
+        let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
+        let legacy = fs::read(state_home.join("omarchy").join("notifications.json").path())
+            .map_err(|e| e.to_string())
+            .and_then(|raw| pyjson::loads_text(&raw));
+        match legacy {
+            Ok(Value::Object(legacy)) => {
+                carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
+                if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
+                    carried["snoozes"] = snoozes.clone();
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if let Ok(quiet) = fs::read(old.join("quiet.json").path())
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| pyjson::loads_text(&raw))
+                {
+                    carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
+                }
+            }
+        }
+        let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
+        text.push(b'\n');
+        atomic(&state, &text)?;
+    }
     let (old_images, new_images) = (old.join("images"), images()?);
     let mut moved = 0;
     // Legacy images are optional even when their source directory cannot be listed.
@@ -553,33 +581,6 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
         }
     }
     trim_history()?;
-    let state = base.join("state.json");
-    if !exists(&state) {
-        let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
-        let legacy = fs::read(state_home.join("omarchy").join("notifications.json").path())
-            .map_err(|e| e.to_string())
-            .and_then(|raw| pyjson::loads_text(&raw));
-        match legacy {
-            Ok(Value::Object(legacy)) => {
-                carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
-                if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
-                    carried["snoozes"] = snoozes.clone();
-                }
-            }
-            Ok(_) => {}
-            Err(_) => {
-                if let Ok(quiet) = fs::read(old.join("quiet.json").path())
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| pyjson::loads_text(&raw))
-                {
-                    carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
-                }
-            }
-        }
-        let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
-        text.push(b'\n');
-        atomic(&state, &text)?;
-    }
     atomic(&base.join(MARKER), b"1\n")?;
     out.extend_from_slice(&line(&json!({"migrated": true, "moved": moved})));
     let _ = out.flush();
