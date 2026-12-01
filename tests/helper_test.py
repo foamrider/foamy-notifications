@@ -543,7 +543,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual((self.box.images / image).stat().st_mode & 0o777, 0o600)
         self.assertTrue((self.box.history / "900-2.json").exists())
         self.assertFalse((old / "1000-1.json").exists())
-        self.assertFalse((old / "images" / image).exists())
+        self.assertEqual((old / "images" / image).read_bytes(), b"png")
         self.assertTrue((old / "images/notes.txt").exists())
         for stock in ("live.json", "history.json", "quiet.json"):
             self.assertTrue((old / stock).exists())
@@ -653,7 +653,19 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(all(r["ok"] for r in self.box.serve(jobs)))
         stamps = sorted(int(p.name.split("-")[0]) for p in self.box.history.iterdir())
         self.assertEqual(stamps, list(range(6, 106)))
-        self.assertEqual(sorted(p.name for p in self.box.images.iterdir()), ["1-1-notes"])
+        self.assertEqual(
+            sorted(p.name for p in self.box.images.iterdir()),
+            ["1-1-appIcon-" + "b" * 64 + ".png", "1-1-image", "1-1-notes"],
+        )
+
+    def test_clear_missing_and_unreadable_history(self):
+        self.box.ok("clear")
+        self.box.base.mkdir(exist_ok=True)
+        self.box.history.write_bytes(b"user file")
+        result = self.box.run("clear")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Not a directory", result.stderr)
+        self.assertEqual(self.box.history.read_bytes(), b"user file")
 
     def test_archive_delete_clear_drop_and_sweep(self):
         self.box.ok("migrate", {})
@@ -662,17 +674,16 @@ class HelperTest(unittest.TestCase):
             self.box.write({"timestamp": int(stamp), "originalId": int(ident), "summary": key})
             (self.box.images / (key + "-image")).write_bytes(b"x")
             (self.box.images / (key + "-extra")).write_bytes(b"x")
+        preserved = {p.name for p in self.box.images.iterdir()}
         self.box.ok("archive", {"keys": ["1-1", "2-2", "9-9"]})
         self.assertEqual(sorted(p.name for p in self.box.history.iterdir()), ["1-1.json", "2-2.json"])
         self.assertEqual(sorted(p.name for p in self.box.popups.iterdir()), ["3-3.json", "4-4.json"])
         self.box.ok("delete", {"key": "3-3"})
         self.assertFalse((self.box.popups / "3-3.json").exists())
-        self.assertFalse(any(p.name.startswith("3-3-") for p in self.box.images.iterdir()))
+        self.assertEqual({p.name for p in self.box.images.iterdir()}, preserved)
         self.box.ok("clear", {})
         self.assertEqual(list(self.box.history.iterdir()), [])
-        self.assertEqual(
-            sorted(p.name for p in self.box.images.iterdir()), ["1-1-extra", "2-2-extra", "4-4-extra", "4-4-image"]
-        )
+        self.assertEqual({p.name for p in self.box.images.iterdir()}, preserved)
         self.box.write({"timestamp": 30, "originalId": 1, "summary": "H"}, history=True)
         self.box.ok("drop", {"keys": ["4-4"]})
         self.assertFalse((self.box.popups / "4-4.json").exists())
@@ -686,7 +697,7 @@ class HelperTest(unittest.TestCase):
                 self.assertEqual(self.box.run("archive", bad).returncode, 1)
                 self.assertEqual(self.box.run("delete", bad).returncode, 1)
         self.box.write({"timestamp": 50, "originalId": 5, "summary": "Live"})
-        for name in [
+        legacy = {
             "50-5-image",
             "50-5-appIcon-ab.png",
             "60-6-image",
@@ -694,7 +705,8 @@ class HelperTest(unittest.TestCase):
             "leftover.tmp",
             ".foamy-x",
             "keep.txt",
-        ]:
+        }
+        for name in legacy:
             (self.box.images / name).write_bytes(b"x")
         (self.box.images / ".foamy-image-dir").mkdir()
         (self.box.images / ".foamy-image-dir/input").write_bytes(b"x")
@@ -702,22 +714,9 @@ class HelperTest(unittest.TestCase):
         self.assertEqual((self.box.images / ".foamy-image-dir/input").read_bytes(), b"x")
         for name in ["leftover.tmp", ".foamy-x"]:
             self.assertEqual((self.box.images / name).read_bytes(), b"x")
-        self.assertEqual(
-            sorted(p.name for p in self.box.images.iterdir()),
-            [
-                ".foamy-image-dir",
-                ".foamy-x",
-                "1-1-extra",
-                "2-2-extra",
-                "4-4-extra",
-                "50-5-appIcon-ab.png",
-                "50-5-image",
-                "keep.txt",
-                "leftover.tmp",
-            ],
-        )
+        self.assertEqual({p.name for p in self.box.images.iterdir()}, preserved | legacy | {".foamy-image-dir"})
 
-    def test_migration_moves_legacy_unhashed_image_copies(self):
+    def test_migration_preserves_legacy_unhashed_image_copies(self):
         old = self.box.state / "omarchy/notifications"
         (old / "history").mkdir(parents=True)
         (old / "images").mkdir()
@@ -729,7 +728,8 @@ class HelperTest(unittest.TestCase):
         )
         self.box.ok("migrate", {})
         moved = self.box.images / "900-2-image"
-        self.assertTrue(moved.exists())
+        self.assertEqual(moved.read_bytes(), b"legacy")
+        self.assertEqual((old / "images/900-2-image").read_bytes(), b"legacy")
         self.assertEqual(self.box.saved("900-2", history=True)["image"], moved.as_uri())
 
     def test_image_uris_match_the_card_prefix_for_any_state_path(self):

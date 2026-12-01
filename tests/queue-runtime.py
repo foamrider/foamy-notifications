@@ -298,6 +298,22 @@ def rss():
 try:
     wait(lambda: ipc("notifications", "ping") == "ok" and not state()["busy"], "startup", 30)
     ipc("notifications", "setDnd", "on")
+    send_buffer("Action retained through failed clear", alias="")
+    wait(lambda: not state()["busy"] and state()["retainedActions"] == 1, "DND action retained")
+    history = base / "state/foamy-notifications/history"
+    held = history.with_name("held-history")
+    history.rename(held)
+    history.touch()
+    assert ipc("notifications", "clear") == "ok"
+    wait(lambda: not state()["busy"], "failed clear completed")
+    failed = state()
+    assert failed["retainedActions"] == failed["tracked"] == failed["nativeTracked"] == 1, failed
+    assert "Not a directory" in failed["lastError"], failed
+    history.unlink()
+    held.rename(history)
+    assert ipc("notifications", "clear") == "ok"
+    wait(lambda: not state()["busy"] and state()["nativeTracked"] == 0, "successful clear released action")
+    assert not list(history.glob("*.json"))
     stall.touch()
     send("Stalled DND write")
     wait(started.exists, "worker is stalled")

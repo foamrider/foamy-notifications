@@ -103,6 +103,53 @@ class Images(unittest.TestCase):
         self.assertTrue(other.name.startswith("1000-2-image-"))
         self.assertTrue(second.exists())
 
+    def test_orphan_cleanup_checks_the_converted_file(self):
+        source = self.image("source.jpg", "-size", "60x40", "xc:red")
+        replacement = self.image("replacement.png", "-size", "24x16", "xc:blue")
+        untouched = self.normalize(source, key="1-1")
+        edited = self.normalize(source, key="2-1")
+        replaced = self.normalize(source, key="3-1")
+        identical_copy = self.normalize(source, key="4-1")
+        edited.write_bytes(replacement.read_bytes())
+        replacement.replace(replaced)
+        copy = self.root / "copy.png"
+        shutil.copy2(identical_copy, copy)
+        copy.replace(identical_copy)
+        for row in self.box.popups.iterdir():
+            row.unlink()
+        self.box.ok("sweep")
+        self.assertFalse(untouched.exists())
+        self.assertEqual(dimensions(edited), (24, 16))
+        self.assertEqual(dimensions(replaced), (24, 16))
+        self.assertEqual(dimensions(identical_copy), (60, 40))
+
+    def test_normalization_and_deletion_preserve_modified_outputs(self):
+        source = self.image("source.jpg")
+        modified = self.normalize(source)
+        modified.write_bytes(b"user data")
+        self.assertIsNone(self.normalize(source))
+        self.assertEqual(modified.read_bytes(), b"user data")
+        other = self.image("other.jpg", "-size", "8x8", "xc:red")
+        current = self.normalize(other)
+        self.assertEqual(modified.read_bytes(), b"user data")
+        self.box.ok("delete", {"key": "1000-1"})
+        self.assertEqual(modified.read_bytes(), b"user data")
+        self.assertFalse(current.exists())
+
+    def test_clear_and_drop_keep_user_images_and_remove_generated_ones(self):
+        source = self.image("source.jpg", "-size", "10x10", "xc:green")
+        for op, args in [("clear", {}), ("drop", {"keys": ["1000-1"]})]:
+            with self.subTest(op=op):
+                icon = self.normalize(source, role="appIcon")
+                picture = self.normalize(source)
+                self.box.history.mkdir(exist_ok=True)
+                self.box.ok("archive", {"key": "1000-1"})
+                picture.write_bytes(b"mine")
+                self.box.ok(op, args)
+                self.assertEqual(picture.read_bytes(), b"mine")
+                self.assertFalse(icon.exists())
+                picture.unlink()
+
     def test_invalid_oversized_and_progressive_allocation(self):
         corrupt = self.image("corrupt.png")
         corrupt.write_bytes(corrupt.read_bytes()[:40])

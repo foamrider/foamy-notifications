@@ -1,11 +1,12 @@
 //! Sender images: bounded reads and conversion by ImageMagick (`file`
 //! picks the coder) into content-addressed private PNGs of at most 720 px.
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use foamy_helper::process::Resource;
 
 use crate::focus::checked;
 use crate::paths::{self, PyPath};
-use crate::{Error, atomic, is_key, list_dir, mkdir_p, remove_missing_ok, sha};
+use crate::{Error, is_key, list_dir, mkdir_p, sha};
 
 /// Largest image read or written.
 pub const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
@@ -50,33 +51,20 @@ pub fn legacy_name(name: &[u8]) -> Option<(&str, &str)> {
     None
 }
 
-/// `([0-9]+-[0-9]+)-(appIcon|image)(-[a-f0-9]+)?(\.png)?` → the key (what
-/// `sweep` may remove once its notification is gone).
-pub fn sweepable(name: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(name).ok()?;
-    let candidates = [Some(text), text.strip_suffix(".png")];
-    for candidate in candidates.into_iter().flatten() {
-        if let Some((key, _)) = legacy_name(candidate.as_bytes()) {
-            return Some(key);
-        }
-        if let Some((rest, hex)) = candidate.rsplit_once('-')
-            && !hex.is_empty()
-            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && let Some((key, _)) = legacy_name(rest.as_bytes())
-        {
-            return Some(key);
-        }
-    }
-    None
+fn open_image(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
 }
 
 /// Reads a regular file of at most [`IMAGE_LIMIT`] bytes, without following
 /// a final symlink or blocking on a FIFO.
 pub fn image_bytes(path: &Path) -> Result<Vec<u8>, Error> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+    read_image(&open_image(path)?)
+}
+
+fn read_image(file: &File) -> Result<Vec<u8>, Error> {
     if !file.metadata()?.file_type().is_file() {
         return Err(Error::Value("Image is not a regular file".into()));
     }
@@ -86,6 +74,107 @@ pub fn image_bytes(path: &Path) -> Result<Vec<u8>, Error> {
         return Err(Error::Value("Image exceeds the size limit".into()));
     }
     Ok(data)
+}
+
+// The input digest in the URL is a cache key. Bind a separate receipt to the
+// generated inode, its intended name and the bytes actually written by magick.
+const RECEIPT: &std::ffi::CStr = c"user.foamy-notifications.png-v1";
+
+fn receipt(file: &File, name: &[u8], data: &[u8]) -> io::Result<String> {
+    let meta = file.metadata()?;
+    let mut record = meta.dev().to_be_bytes().to_vec();
+    record.extend_from_slice(&meta.ino().to_be_bytes());
+    record.extend_from_slice(name);
+    record.extend_from_slice(sha::hex_digest(data).as_bytes());
+    Ok(sha::hex_digest(&record))
+}
+
+fn mark_generated(file: &File, name: &[u8], data: &[u8]) -> io::Result<()> {
+    let value = receipt(file, name, data)?;
+    // SAFETY: the descriptor and both buffers live through the call.
+    if unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            RECEIPT.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    } < 0
+    {
+        let error = io::Error::last_os_error();
+        // Such stores can display the output but cannot prove ownership for cleanup.
+        if error.raw_os_error() != Some(libc::EOPNOTSUPP) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn verified(path: &Path, name: &[u8]) -> bool {
+    let Ok(file) = open_image(path) else {
+        return false;
+    };
+    let mut stored = [0u8; 64];
+    // SAFETY: the destination buffer has exactly the size passed here.
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            RECEIPT.as_ptr(),
+            stored.as_mut_ptr().cast(),
+            stored.len(),
+        )
+    };
+    if len != stored.len() as isize {
+        return false;
+    }
+    read_image(&file)
+        .is_ok_and(|data| receipt(&file, name, &data).is_ok_and(|proof| proof.as_bytes() == stored))
+}
+
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL terminated and live through this Linux syscall.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn remove_generated(path: &PyPath) -> Result<(), Error> {
+    if !verified(path.path(), path.name()) {
+        return Ok(());
+    }
+    // Take the directory entry before the final check. A replacement at its
+    // public name after this point belongs to its writer.
+    let scratch = Scratch::new(path.parent().path())?;
+    let held = scratch.0.join("held");
+    match rename_new(path.path(), &held) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    }
+    if verified(&held, path.name()) {
+        fs::remove_file(&held)?;
+    } else if let Err(error) = rename_new(&held, path.path()) {
+        // Scratch never unlinks held. Keep both files on a restore conflict.
+        return Err(Error::Value(format!(
+            "Changed image preserved at {}: {error}",
+            held.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The size of a converted PNG, at most 720 × 720.
@@ -154,7 +243,33 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        for name in ["input", "output.png"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
+        let _ = fs::remove_dir(self.0.join("empty"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// Preserve the legacy source and publish its copy only at an unused name.
+pub fn copy_legacy(from: &PyPath, to: &PyPath) -> Result<(), Error> {
+    let source = open_image(from.path())?;
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let scratch = Scratch::new(to.parent().path())?;
+    let temp = scratch.0.join("input");
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    io::copy(&mut source.take(meta.len()), &mut file)?;
+    file.sync_all()?;
+    match rename_new(&temp, to.path()) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => Ok(result?),
     }
 }
 
@@ -184,9 +299,7 @@ pub fn normalize_image(source: &PyPath, key: &str, role: &str) -> Result<PyPath,
         return Ok(source.clone());
     }
     let destination = images.join(&format!("{key}-{role}-{digest}.png"));
-    if let Ok(existing) = image_bytes(destination.path())
-        && png_dimensions(&existing).is_ok()
-    {
+    if verified(destination.path(), destination.name()) {
         return Ok(destination);
     }
     let policy = policy().filter(|p| fs::metadata(p).is_ok_and(|m| m.is_file()));
@@ -249,18 +362,26 @@ pub fn normalize_image(source: &PyPath, key: &str, role: &str) -> Result<PyPath,
         magick = magick.stdin(data);
     }
     checked(magick, "magick", 5)?;
-    let normalized = image_bytes(&output)?;
+    let file = open_image(&output)?;
+    let normalized = read_image(&file)?;
     png_dimensions(&normalized)?;
-    atomic(&destination, &normalized)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    mark_generated(&file, destination.name(), &normalized)?;
+    file.sync_all()?;
+    match rename_new(&output, destination.path()) {
+        // A legacy cache entry (or a competing conversion) is usable if the
+        // bytes agree. Never claim or overwrite the file in that case.
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && image_bytes(destination.path()).is_ok_and(|current| current == normalized) => {}
+        result => result?,
+    }
+    File::open(images.path())?.sync_all()?;
     // A new URL keeps Qt from reusing the original or a previous replacement's cached image.
-    let prefix = format!("{key}-{role}-");
-    for (name, path) in list_dir(&images) {
-        if name.starts_with(prefix.as_bytes())
-            && name.ends_with(b".png")
-            && path != destination
-            && image_name(&name).is_some()
-        {
-            remove_missing_ok(&path)?;
+    for entry in list_dir(&images)? {
+        let (name, path) = entry?;
+        if path != destination && image_name(&name) == Some((key, role)) {
+            remove_generated(&path)?;
         }
     }
     Ok(destination)
@@ -288,10 +409,6 @@ mod tests {
         );
         assert_eq!(legacy_name(b"9-9-image"), Some(("9-9", "image")));
         assert_eq!(legacy_name(b"9-9-x-image"), None);
-        assert_eq!(sweepable(b"5-5-image-ab.png"), Some("5-5"));
-        assert_eq!(sweepable(b"5-5-appIcon.png"), Some("5-5"));
-        assert_eq!(sweepable(b"5-5-appIcon-"), None);
-        assert_eq!(sweepable(b"5-5-extra"), None);
     }
 
     #[test]

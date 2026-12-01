@@ -7,7 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use serde_json::{Map, Value, json};
 
-use crate::images::{image_name, legacy_name, normalize_image, sweepable};
+use crate::images::{copy_legacy, image_name, legacy_name, normalize_image, remove_generated};
 use crate::paths::{self, PyPath, local_image};
 use crate::pyjson::{self, py_eq, py_str, truthy};
 use crate::{Error, LIMIT, atomic, get, is_key, iterate, list_dir, mkdir_p, remove_missing_ok};
@@ -74,14 +74,20 @@ fn read_prefix(path: &PyPath, limit: usize) -> io::Result<Vec<u8>> {
 
 /// `<key>.json` entries of `folder` (a missing folder has none), the key
 /// matching `[0-9]+-[0-9]+`.
-fn notification_files(folder: &PyPath) -> Vec<(String, PyPath)> {
-    list_dir(folder)
-        .into_iter()
-        .filter_map(|(name, path)| {
-            let stem = std::str::from_utf8(name.strip_suffix(b".json")?).ok()?;
-            is_key(stem).then(|| (stem.to_string(), path))
-        })
-        .collect()
+fn notification_files(folder: &PyPath) -> Result<Vec<(String, PyPath)>, Error> {
+    // Finish enumeration before clear or trim can remove any rows.
+    let mut files = Vec::new();
+    for entry in list_dir(folder)? {
+        let (name, path) = entry?;
+        if let Some(key) = name
+            .strip_suffix(b".json")
+            .and_then(|s| std::str::from_utf8(s).ok())
+            && is_key(key)
+        {
+            files.push((key.to_string(), path));
+        }
+    }
+    Ok(files)
 }
 
 /// The timestamp part of a key as a number, compared without overflow.
@@ -189,13 +195,10 @@ fn normalize_entry(entry: &mut Map<String, Value>, copies: Option<&Value>) -> Re
 }
 
 fn remove_images(key: &str) -> Result<(), Error> {
-    let prefix = format!("{key}-");
-    let (icon, image) = (format!("{key}-appIcon"), format!("{key}-image"));
-    for (name, path) in list_dir(&images()?) {
-        if name.starts_with(prefix.as_bytes())
-            && (name == icon.as_bytes() || name == image.as_bytes() || image_name(&name).is_some())
-        {
-            remove_missing_ok(&path)?;
+    for entry in list_dir(&images()?)? {
+        let (name, path) = entry?;
+        if image_name(&name).is_some_and(|(owner, _)| owner == key) {
+            remove_generated(&path)?;
         }
     }
     Ok(())
@@ -212,7 +215,7 @@ fn drop_keys(keys: &[String]) -> Result<(), Error> {
 }
 
 fn trim_history() -> Result<(), Error> {
-    let mut files = notification_files(&history()?);
+    let mut files = notification_files(&history()?)?;
     newest_first(&mut files);
     for (key, path) in files.iter().skip(HISTORY_LIMIT) {
         remove_missing_ok(path)?;
@@ -290,7 +293,7 @@ pub fn read(data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Error> {
     } else {
         popups()?
     };
-    let mut files = notification_files(&folder);
+    let mut files = notification_files(&folder)?;
     newest_first(&mut files);
     let mut count = 0;
     for (key, path) in files {
@@ -385,18 +388,13 @@ pub fn archive(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Erro
 pub fn delete(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> {
     for key in keys_or_key(data, 2048)? {
         remove_missing_ok(&popups()?.join(&format!("{key}.json")))?;
-        let prefix = format!("{key}-");
-        for (name, path) in list_dir(&images()?) {
-            if name.starts_with(prefix.as_bytes()) {
-                remove_missing_ok(&path)?;
-            }
-        }
+        remove_images(&key)?;
     }
     Ok(())
 }
 
 pub fn clear(_data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> {
-    for (key, path) in notification_files(&history()?) {
+    for (key, path) in notification_files(&history()?)? {
         remove_missing_ok(&path)?;
         remove_images(&key)?;
     }
@@ -412,7 +410,7 @@ pub fn drop(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> 
         let limit = before.to_string();
         let mut keys = Vec::new();
         for folder in [popups()?, history()?] {
-            for (key, _) in notification_files(&folder) {
+            for (key, _) in notification_files(&folder)? {
                 let digits = stamp(&key);
                 if digits.len() < limit.len()
                     || (digits.len() == limit.len() && digits <= limit.as_str())
@@ -430,22 +428,16 @@ pub fn drop(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> 
 
 pub fn sweep(_data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> {
     // A restart can kill a write between its image copy and its JSON.
-    let images = images()?;
-    if !is_dir(&images) {
-        return Ok(());
-    }
-    for entry in fs::read_dir(images.path())? {
-        let entry = entry?;
-        let name = std::os::unix::ffi::OsStrExt::as_bytes(entry.file_name().as_os_str()).to_vec();
-        let path = images.join_bytes(&name);
-        // A scratch name cannot establish who owns its current contents.
-        // Only consider orphan notification images; never traverse scratch trees.
-        if entry.file_type()?.is_file()
-            && let Some(key) = sweepable(&name)
-            && !exists(&popups()?.join(&format!("{key}.json")))
-            && !exists(&history()?.join(&format!("{key}.json")))
+    for entry in list_dir(&images()?)? {
+        let (name, path) = entry?;
+        if let Some((key, _)) = image_name(&name)
+            && !popups()?.join(&format!("{key}.json")).path().try_exists()?
+            && !history()?
+                .join(&format!("{key}.json"))
+                .path()
+                .try_exists()?
         {
-            remove_missing_ok(&path)?;
+            remove_generated(&path)?;
         }
     }
     Ok(())
@@ -471,19 +463,6 @@ fn rewrite(
             row.insert(role.into(), Value::String(uri));
         }
     }
-    Ok(())
-}
-
-fn copy_private(from: &PyPath, to: &PyPath) -> Result<(), Error> {
-    let mut source = File::open(from.path())?;
-    let mut target = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o666)
-        .open(to.path())?;
-    io::copy(&mut source, &mut target)?;
-    fs::set_permissions(to.path(), fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
@@ -535,8 +514,7 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
                 && !is_symlink(&path)
                 && !exists(&target)
             {
-                copy_private(&path, &target)?;
-                remove_missing_ok(&path)?;
+                copy_legacy(&path, &target)?;
             }
         }
     }
@@ -544,7 +522,7 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
         if !is_dir(&source_dir) || is_symlink(&source_dir) {
             continue;
         }
-        for (_, path) in notification_files(&source_dir) {
+        for (_, path) in notification_files(&source_dir)? {
             if is_symlink(&path) || !is_file(&path) {
                 continue;
             }

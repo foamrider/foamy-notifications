@@ -52,7 +52,7 @@
 //!   newest 1000 kept, one per line), then drops them.
 //! - `archive {keys ≤ 2048 | key}`: moves `popups/<key>.json` (a regular
 //!   file, not a symlink) to history, then trims history.
-//! - `delete {keys ≤ 2048 | key}`: removes the popup file and every
+//! - `delete {keys ≤ 2048 | key}`: removes the popup file and its verified, unchanged
 //!   `images/<key>-*`.
 //! - `clear {}`: removes every history file and its images.
 //! - `drop {before: int ≥ 0}` drops every popup and history key with a
@@ -61,7 +61,7 @@
 //! - `sweep {}`: removes orphan notification image files
 //!   of keys that have neither a popup nor a history file.
 //! - `migrate {}`: once (marker `.migrated-from-omarchy-notifications`),
-//!   moves Foamy's 4.0 files from `$XDG_STATE_HOME/omarchy/notifications`
+//!   moves Foamy's 4.0 rows and copies their images from `$XDG_STATE_HOME/omarchy/notifications`
 //!   (`<key>.json`, `history/<key>.json`, `images/<key>-<role>[-<sha>.png]`;
 //!   stock files stay) and writes `state.json` (`{"version": 5, "dnd",
 //!   "snoozes"}` from `omarchy/notifications.json`, else `quiet.json`).
@@ -99,7 +99,7 @@
 //! `file://` URI without host, query or fragment of a regular file (no
 //! final symlink, no FIFO) of at most 5 MiB. That file is converted to
 //! `images/<key>-<role>-<sha256 of the input>.png` (reused when present and
-//! valid; older PNGs of the same key and role are removed): `file -b
+//! verified; older verified PNGs of the same key and role are removed): `file -b
 //! --mime-type` (2 s) picks the coder (PNG, JPEG, GIF, WEBP, BMP, ICO, SVG
 //! through RSVG on stdin), then in a private scratch directory `magick
 //! -background none <coder>:<input>[0] -auto-orient -resize 720x720>
@@ -248,19 +248,26 @@ pub fn remove_missing_ok(path: &PyPath) -> Result<(), Error> {
     }
 }
 
-/// The entries of a directory as `(name, path)`; none when it can't be read.
-pub fn list_dir(dir: &PyPath) -> Vec<(Vec<u8>, PyPath)> {
-    let Ok(entries) = fs::read_dir(dir.path()) else {
-        return Vec::new();
+/// Only an absent folder is empty. Keep per-entry errors visible to callers.
+pub fn list_dir(
+    dir: &PyPath,
+) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>, PyPath)>> + '_> {
+    let entries = match fs::read_dir(dir.path()) {
+        Ok(entries) => Some(entries),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(dir.path())
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
     };
-    entries
-        .flatten()
-        .map(|entry| {
-            let name = entry.file_name().as_bytes().to_vec();
-            let path = dir.join_bytes(&name);
-            (name, path)
-        })
-        .collect()
+    Ok(entries.into_iter().flatten().map(|entry| {
+        let name = entry?.file_name().as_bytes().to_vec();
+        let path = dir.join_bytes(&name);
+        Ok((name, path))
+    }))
 }
 
 /// Writes `data` to `path` atomically, mode 0600, creating the directory.
