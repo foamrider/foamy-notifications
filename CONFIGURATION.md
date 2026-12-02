@@ -218,6 +218,9 @@ The plugin uses a browser notification's leading website origin to select its
 web-app window. It accepts a leading HTTP(S) URL or link, and a bare hostname
 on its own first line, as supplied by Vivaldi. It does not treat links inside
 the message as app identity. This lookup is shared with Notification Center.
+Firefox sends only the page's own text, without an origin, so a Firefox
+notification names no website: its snooze applies to Firefox, and a link on
+its first line is offered as a button like any other link.
 
 For a Chromium-family browser (Vivaldi, Chrome, Chromium, Brave, Edge), a click
 on a notification that names its website focuses that website's app window
@@ -360,12 +363,22 @@ python3 tests/browser-ui.py
 python3 tests/motion.py
 python3 tests/runtime.py
 # The overflow queue: order, timers, replacements, CloseNotification, DND,
-# restart survival, screen space, the hover rule and the hold while hovered:
+# restart survival, screen space, the hover rule and the hold while hovered,
+# an output that goes away, plus the stock IPC contract and no running timer
+# at idle:
 python3 tests/overflow-runtime.py
-# Stalled-worker floods, raw 4 MiB buffers, replacements and context backlog:
+# The shipped popup windows on two offscreen outputs: which output shows
+# which cards and the waiting count, and no binding loop or TypeError in the
+# log while cards show, go and the windows unmap:
+python3 tests/windows-runtime.py
+# Stalled-worker floods, raw 4 MiB buffers, replacements, context backlog,
+# a failing context query, and a helper that dies and restarts with backoff:
 python3 tests/queue-runtime.py
 # Center preference saves through the host API (shell.updateEntryInline):
 python3 tests/preferences-runtime.py
+# Real popup image intake: D-Bus hint, helper conversion, card image
+# (needs ImageMagick 7 and file):
+python3 tests/images-ui.py
 # Also exercise the center, if its checkout is available:
 FOAMY_CENTER_SOURCE=/path/to/foamy-notification-center python3 tests/runtime.py
 ```
@@ -377,8 +390,8 @@ notifications go to the test's own shell on a private bus, never to the
 desktop's notification daemon.
 
 ```sh
-# Real popup image intake and GPU rendering:
-FOAMY_TEST_DESKTOP=1 python3 tests/images-ui.py
+# GPU-rendered image captures:
+FOAMY_TEST_DESKTOP=1 python3 tests/images-ui.py --desktop
 # First-popup mapping, final-popup unmapping, and cards that do not fit the
 # real screen waiting in the queue:
 FOAMY_TEST_DESKTOP=1 python3 tests/layer.py
@@ -388,16 +401,24 @@ FOAMY_TEST_DESKTOP=1 python3 tests/render.py --desktop
 FOAMY_TEST_DESKTOP=1 python3 tests/motion.py --desktop
 # The sharing prompt on real layer surfaces:
 FOAMY_TEST_DESKTOP=1 python3 tests/features-runtime.py --desktop
-# Everything above that suite.sh runs (images-ui, layer):
+# Everything above that suite.sh runs (layer):
 FOAMY_TEST_DESKTOP=1 tests/validate.sh
 ```
 
-The render test uses the real card with synthetic data at wide and narrow widths.
+The render, browser-ui, motion and images-ui tests (and layer and
+features-runtime `--desktop`) save PNG captures of what they draw, as visual
+evidence. After a pass they keep only these captures, in the folder they
+print, and remove the rest of their directory in `/tmp`. After a failure they
+keep everything, for diagnosis.
+
+The render test uses the real card with synthetic data at wide and narrow widths,
+and fails when a text leaves the card or spills out of its box, or a binding error is logged.
 The runtime and queue tests use the installed PyGObject/Gio bindings to send raw
 pixel buffers without command-line size limits. They exercise actual notification
 D-Bus traffic on a private bus and temporary home directory. Qt's offscreen platform cannot create layer-shell surfaces, so
-that test omits only the popup windows. Complete Wayland placement, hover, and
-fullscreen behavior must also be checked in a desktop session.
+these tests leave out the popup windows; the windows test runs them as plain
+windows on two offscreen outputs. Complete Wayland placement,
+hover, and fullscreen behavior must also be checked in a desktop session.
 
 ### Omarchy 4.5 additions
 

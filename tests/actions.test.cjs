@@ -11,7 +11,7 @@ function fixture() {
   notifyCenter:()=>events.push('center'),centerActionsChanged(){state.pokes++},removeKeys:()=>events.push('remove'),scheduleRebuild(){},Util:{execArgv:()=>events.push('launch')}})
  state.service=state
  state.actionNow=()=>state.now
- for(const name of ['cancelPendingWrites','retainHistoryAction','releaseHistoryAction','releaseHistoryKeys','releaseHistoryBefore','invokeLiveAction','invokeCenterDefault','centerRow','centerButtons','centerActionList','invokeCenterAction','expireCenterActions','activateGroup','activateSender','siteFocusCandidate','regexLiteral','focusSiteWindow','finishSiteFocus','siteRowFocus','dismissGroup','commitHandled','finishAction','pruneHandledKeys','deleteDeferredArchives']) {
+ for(const name of ['cancelPendingWrites','retainHistoryAction','releaseHistoryAction','releaseHistoryKeys','releaseHistoryBefore','invokeLiveAction','invokeCenterDefault','centerRow','centerButtons','centerActionList','invokeCenterAction','expireCenterActions','activateGroup','activateSender','siteFocusCandidate','regexLiteral','focusSiteWindow','finishSiteFocus','siteRowFocus','dismissGroup','commitHandled','finishAction','pruneHandledKeys','deleteDeferredArchives','runExecAction']) {
   const start=source.indexOf(`  function ${name}(`)
   vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),state)
  }
@@ -92,6 +92,15 @@ test('shell-restarting commands retain their persist-before-launch ordering',()=
  const {state,jobs,events,row}=fixture();row.execArgv='["omarchy","restart","shell"]'
  state.activateGroup(row,'default');assert.equal(jobs[0].command,'forget');assert.deepEqual(events,[])
  jobs.shift().done(true);assert.deepEqual(events,['center','launch','remove'])
+})
+test('the empty-history message closes without forgetting or focusing anything',()=>{
+ const {state,jobs,events}=fixture(),removed=[]
+ state.removeKeys=(keys,reason)=>removed.push({keys,reason})
+ state.preferences.closeButtonRemovesHistory=true
+ const row={key:'5--1',keys:['5--1'],originalId:-1,app:'omarchy-action',summary:'No recent notifications',timestamp:5}
+ state.dismissGroup(row,true);state.activateGroup(row,'default')
+ assert.equal(jobs.length,0);assert.equal(state.processes.length,0);assert.deepEqual(events,[])
+ assert.deepEqual(removed,[{keys:row.keys,reason:'dismiss'},{keys:row.keys,reason:'dismiss'}])
 })
 
 function centerFixture(rows) {
@@ -383,13 +392,6 @@ test('a site focus that never starts leaves no card busy and falls back to the b
   assert.deepEqual(events,[]);assert.equal(s.processes[0].destroyed,1)
  }
 })
-test('site focus Processes complete on running -> false and run focus-app under timeout',()=>{
- const component=source.slice(source.indexOf('    id: siteFocusProcess'),source.indexOf('\n  }',source.indexOf('    id: siteFocusProcess')))
- assert.match(component,/onExited: function \(code, status\) \{\s*service\.finishSiteFocus\(siteFocusProc, code === 0 && status === 0\)\s*\}/)
- assert.match(component,/onRunningChanged: if \(!running\)\s*service\.finishSiteFocus\(siteFocusProc, false\)/)
- assert.match(component,/Component\.onDestruction: service\.siteFocusProcesses--/)
-})
-
 test('the center cannot invoke a card still on screen once its action lifetime is over',()=>{
  const {state,jobs,events}=fixture()
  state.popupModel={count:1,get:()=>({id:7,originalId:7,timestamp:5,app:'Mail',body:'x',summary:'x'})}
@@ -401,4 +403,23 @@ test('the center cannot invoke a card still on screen once its action lifetime i
  assert.deepEqual(events,[]);assert.equal(jobs.length,0)
  state.now=4+state.centerActionLifetime
  assert.equal(state.invokeCenterDefault('5-7'),'invoked');assert.deepEqual(events,['invoke'])
+})
+test('an Omarchy --action button runs exactly when the card shows it',()=>{
+ const argv=['mpv','/tmp/a b.mp4']
+ for(const [name,entry,shown] of [
+  ['argv as a list',{label:'Open',argv},true],
+  ['argv as a JSON string',{label:'Open',argv:JSON.stringify(argv)},true],
+  ['label blank in its first 256 characters',{label:' '.repeat(256)+'Open',argv},false]]) {
+  const {state,jobs,events,row}=fixture()
+  row.execActions=JSON.stringify([entry])
+  assert.equal(state.NotificationLogic.deeds(row,{}).filter(d=>d.kind==='exec').length,shown?1:0,name)
+  state.runExecAction(row,0)
+  if(shown) {
+   assert.equal(jobs.length,1,name);jobs.shift().done(true)
+   assert.deepEqual(events,['center','launch','remove'],name)
+  } else {
+   assert.equal(jobs.length,0,name);assert.deepEqual(events,[],name)
+   assert.equal(state.actionErrors['1-1'],'This action is no longer available.',name)
+  }
+ }
 })

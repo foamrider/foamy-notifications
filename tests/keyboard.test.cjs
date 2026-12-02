@@ -35,13 +35,6 @@ test('act with several choices hands the keyboard over; keys move, number and di
  f.s.startKeyboard('');f.s.keyboardPressed(Qt.Key_Escape,'');assert.equal(f.s.keyboardMode,false)
  assert.equal(f.s.keyboardPressed(Qt.Key_Down,''),false,'keys are not taken outside keyboard mode')
 })
-test('stock IPC methods and the shortcut entry point exist on the notifications target',()=>{
- const block=source.slice(source.indexOf('    target: "notifications"'),source.indexOf('    target: "foamy.notifications"'))
- for(const fn of ['act(): string','keyboard(): string','invokeAction(n: int): string','count(): string','expand(): string','probe(): string','isDnd(): string','dndState(): string','showHistory(): string','dismissOne(): string','dismissAll(): string','invokeLast(): string'])
-  assert.ok(block.includes('function '+fn),fn)
- assert.ok(source.includes('  function runShortcut(method)'))
- assert.match(source,/FoamyIpc \{\s+id: ipcHandler\s+target: "notifications"/)
-})
 test('keyboard focus goes to an output that shows the card, never to a fullscreen one hiding it',()=>{
  const f=fixture([card('2-2',{urgency:1}),card('1-1',{urgency:2})])
  f.s.targetMonitors=['A','B'];f.s.preferences.suppressFullscreen=true;f.s.fullscreenMonitors=['A']
@@ -51,5 +44,4 @@ test('keyboard focus goes to an output that shows the card, never to a fullscree
  assert.equal(f.s.startKeyboard(''),true);assert.equal(f.s.keyboardKey,'1-1','normal cards hidden everywhere are skipped')
  f.s.keyboardPressed(Qt.Key_Up,'');assert.equal(f.s.keyboardKey,'1-1')
  f.s.preferences.fullscreenCritical=false;f.s.stopKeyboard();assert.equal(f.s.startKeyboard(''),false)
- assert.match(source,/takesKeyboard: service.keyboardMode && service.keyboardScreen === screen.name/)
 })

@@ -1,5 +1,9 @@
 // Notification service for the omarchy shell.
 
+// The popup windows, their stack delegate and the site-focus Process use the
+// service's ids; binding them to this file lets qmllint check those reads.
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import Quickshell
 import Quickshell.Hyprland
@@ -42,8 +46,7 @@ Item {
   readonly property string imagesDir: stateDir + "images/"
   // Keys handled here (clicked/acted on), newest last; the center reads it.
   readonly property string handledPath: stateDir + "handled"
-  // True once the one-time migration ran and live popups were restored.
-  property bool stateMigrated: false
+  property string migrationState: "pending"
   property bool storeReady: false
   // Toasts are fixed to the top-right corner. They only clear the omarchy bar
   // when the bar occupies the top or right edge, so left/bottom bars do not
@@ -53,18 +56,17 @@ Item {
   readonly property string barPosition: shell && shell.barConfig ? String(shell.barConfig.position || "top") : "top"
   readonly property bool barVertical: barPosition === "left" || barPosition === "right"
   readonly property int defaultBarSize: barVertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal
-  readonly property int liveBarSize: {
+  function barClearanceFor(screenName) {
     var bar = shell && shell.bar ? shell.bar : null
     if (!bar)
-      return defaultBarSize
+      return defaultBarSize + Style.gapsOut
     if (bar.barHidden)
-      return 0
+      return Style.gapsOut
     // A notch can thicken the bar on one screen (barSizeFor); the host's own
     // panels fall back to barSize the same way.
-    var size = Number(typeof bar.barSizeFor === "function" ? bar.barSizeFor(service.focusedMonitor) : bar.barSize)
-    return isFinite(size) && size > 0 ? size : defaultBarSize
+    var size = Number(typeof bar.barSizeFor === "function" ? bar.barSizeFor(screenName) : bar.barSize)
+    return (isFinite(size) && size > 0 ? size : defaultBarSize) + Style.gapsOut
   }
-  readonly property int barClearance: liveBarSize + Style.gapsOut
 
   // Live Notification objects by originalId, kept OUT of the ListModels: a
   // QObject stored in a model role becomes a dangling C++ pointer when the
@@ -273,10 +275,6 @@ Item {
   onGlobalSnoozeUntilChanged: if (globalSnoozeUntil > 0 && sharingActive)
     sharingOfferHandled = true
 
-  function offersFor(row) {
-    return Features.offers(row)
-  }
-
   function featureAction(group, kind, value) {
     // Resolve the current card so stale delegates cannot act on replacement text.
     var row = displayGroups.find(function (row) {
@@ -299,10 +297,7 @@ Item {
         finishAction(row.key, "Clipboard is busy. Try again.")
         return
       }
-      clipboardProc.entryKey = row.key
-      clipboardProc.value = value
-      clipboardProc.mode = "copy"
-      clipboardProc.running = true
+      startClipboard("copy", row.key, value)
     } else if (kind === "link" && value === offers.link && Security.safeHttpUrl(value)) {
       if (!Qt.openUrlExternally(Security.safeHttpUrl(value)))
         finishAction(row.key, "Could not open the link. Try again.")
@@ -312,7 +307,7 @@ Item {
   // An omarchy-notification-send --action button. Its argv runs like the click
   // command: handling is persisted first, because the command may restart the shell.
   function runExecAction(group, index) {
-    var actions = Security.parseExecActions(group.execActions)
+    var actions = NotificationLogic.parseExecActions(group.execActions)
     if (!actions || !(index >= 0 && index < actions.length)) {
       finishAction(group.key, "This action is no longer available.")
       return
@@ -342,39 +337,59 @@ Item {
         restart()
         return
       }
-      clipboardProc.entryKey = ""
-      clipboardProc.value = service.clipboardSecret
-      clipboardProc.mode = "clear"
-      clipboardProc.running = true
+      service.startClipboard("clear", "", service.clipboardSecret)
     }
   }
+
+  function startClipboard(mode, entryKey, value) {
+    clipboardProc.entryKey = entryKey
+    clipboardProc.value = value
+    clipboardProc.mode = mode
+    clipboardProc.inFlight = true
+    clipboardProc.stdinEnabled = true
+    clipboardProc.running = true
+  }
+
+  function finishClipboard(code, status) {
+    if (!clipboardProc.inFlight)
+      return
+    clipboardProc.inFlight = false
+    if (code === 0 && status === 0 && clipboardProc.mode === "copy") {
+      service.clipboardSecret = clipboardProc.value
+      service.clipboardCopiedKey = clipboardProc.entryKey
+      clipboardExpiry.restart()
+      service.finishAction(clipboardProc.entryKey, "")
+    } else if (clipboardProc.mode === "copy")
+      service.finishAction(clipboardProc.entryKey, "Could not copy the code. Check wl-copy and try again.")
+    else {
+      if (code !== 0 || status !== 0)
+        service.reportPersistenceError("Could not check or clear the verification-code clipboard")
+      service.clipboardSecret = ""
+      service.clipboardCopiedKey = ""
+    }
+    clipboardProc.entryKey = ""
+    clipboardProc.value = ""
+    clipboardProc.stdinEnabled = true
+  }
+
   Process {
     id: clipboardProc
+    property bool inFlight: false
     property string entryKey: ""
     property string value: ""
     property string mode: "copy"
-    command: ["bash", Qt.resolvedUrl("bin/notification-clipboard").toString().replace(/^file:\/\//, ""), mode]
+    command: ["bash", service.pluginDir + "/bin/notification-clipboard", mode]
     stdinEnabled: true
     onStarted: {
       write(value + "\n")
       stdinEnabled = false
     }
     onExited: function (code, status) {
-      if (code === 0 && status === 0 && mode === "copy") {
-        service.clipboardSecret = value
-        service.clipboardCopiedKey = entryKey
-        clipboardExpiry.restart()
-        service.finishAction(entryKey, "")
-      } else if (mode === "copy")
-        service.finishAction(entryKey, "Could not copy the code. Check wl-copy and try again.")
-      else {
-        if (code !== 0 || status !== 0)
-          service.reportPersistenceError("Could not check or clear the verification-code clipboard")
-        service.clipboardSecret = ""
-        service.clipboardCopiedKey = ""
-      }
-      value = ""
-      stdinEnabled = true
+      service.finishClipboard(code, status)
+    }
+    onRunningChanged: {
+      if (!running)
+        service.finishClipboard(127, 0)
     }
   }
 
@@ -546,11 +561,32 @@ Item {
       delete retainedHistory[previousKey]
     liveRefs[snapshot.originalId] = notification
     liveKeys[snapshot.originalId] = NotificationLogic.imageStem(snapshot)
+    // True while the first popup insert below waits for the end of this event
+    // loop turn: until it runs, an update has no row to go to.
+    var insertPending = false
     // Guard the delete: a newer notification may have reused this originalId
     // (freedesktop replaces_id) and taken over the map slot.
     notification.closed.connect(function () {
       if (service.liveRefs[snapshot.originalId] !== notification)
         return
+      // A sender can update a notification and withdraw it in one turn of the
+      // event loop, before the deferred refresh has run. Apply the update now,
+      // while the object can still be read. The server is releasing it, so a
+      // refused update must not untrack it here: that reports the close twice.
+      // (Raw pixels never wait: imageChanged detaches them at once.) Before
+      // the first insert there is no row yet; the insert inserts `snapshot`
+      // and cannot read the object any more, so the update goes into it.
+      var updated = null
+      if (!NotificationLogic.notificationWithinLimits(notification))
+        service.reportPersistenceError("Notification update exceeds sender limits")
+      else if (insertPending)
+        updated = NotificationLogic.replacementSnapshot(notification, snapshot.originalId, snapshot.timestamp)
+      else
+        service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+      if (updated && NotificationLogic.popupRowChanged(snapshot, updated)) {
+        Object.assign(snapshot, updated)
+        service.persistPopupFile(snapshot)
+      }
       delete service.liveRefs[snapshot.originalId]
       delete service.liveKeys[snapshot.originalId]
       var closedKey = NotificationLogic.imageStem(snapshot)
@@ -598,7 +634,9 @@ Item {
     watchForUpdates(notification, snapshot)
     // Qt.callLater avoids "QV4::Object::insertMember" crashes when a
     // Repeater is mid-incubation while we mutate its model.
+    insertPending = true
     Qt.callLater(function () {
+      insertPending = false
       var place = removePopupsByOriginalId(snapshot.originalId, NotificationLogic.popupFileName(snapshot))
       popupModel.insert(0, snapshot)
       service.inheritPlace(snapshot, place)
@@ -695,11 +733,18 @@ Item {
     function refresh() {
       service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
     }
+    // The server writes an update one property at a time and signals each
+    // one. Refresh once, after the last: the sender limits then judge the
+    // whole update, so a refused one leaves no part of it on the card or on
+    // disk. Qt.callLater runs the same function once per event loop turn.
+    function refreshAfterUpdate() {
+      Qt.callLater(refresh)
+    }
 
     for (var i = 0; i < updateSignals.length; i++) {
       var signal = notification[updateSignals[i]]
       if (signal && typeof signal.connect === "function")
-        signal.connect(refresh)
+        signal.connect(refreshAfterUpdate)
     }
   }
 
@@ -1740,7 +1785,6 @@ Item {
     var safeSnapshot = Features.redact(placed)
     var persistable = NotificationLogic.persistablePopup(safeSnapshot, imagesDir)
     var version = ++nextImageWriteVersion
-    imageWriteVersions[NotificationLogic.imageStem(snapshot)] = version
     var accepted = enqueueHelperJob("write", {
       entry: persistable.entry,
       copies: persistable.copies,
@@ -1750,8 +1794,11 @@ Item {
         image: String(safeSnapshot.image || "")
       }
     }, null, NotificationLogic.imageStem(snapshot))
-    if (!accepted)
-      delete imageWriteVersions[NotificationLogic.imageStem(snapshot)]
+    // Only an accepted write claims the card's image version: after a refused
+    // one, the result of an earlier write still queued for this card stays
+    // valid. The helper replies later, never inside enqueueHelperJob.
+    if (accepted)
+      imageWriteVersions[NotificationLogic.imageStem(snapshot)] = version
     return accepted
   }
 
@@ -1844,18 +1891,30 @@ Item {
   }
 
   function clearHistory() {
-    var keys = Object.keys(liveKeys).map(function (id) {
-      return liveKeys[id]
+    // Pending silenced writes can acquire a sender action before the clear runs.
+    // Leave those writes in order so a refused or failed clear loses no history.
+    var keys = new Set(Object.keys(retainedHistory))
+    if (runningJob && runningJob.historyWrite)
+      keys.add(runningJob.writeKey)
+    popupFileQueue.forEach(function (job) {
+      if (job.historyWrite)
+        keys.add(job.writeKey)
     })
-    Object.keys(retainedHistory).forEach(function (key) {
-      service.releaseHistoryAction(key)
+    // deferMove replaces the map, so this snapshot excludes later arrivals.
+    var moves = deferredMoves
+    return enqueueHelperJob("clear", {}, function (ok) {
+      if (!ok)
+        return
+      service.deleteDeferredArchives(function (key) {
+        return moves[key] === "archive"
+      })
+      keys.forEach(function (key) {
+        if (service.retainedHistory[key])
+          service.releaseHistoryAction(key)
+      })
+      // A sender update while the clear was pending must not recreate its row.
+      service.cancelPendingWrites(Array.from(keys), true)
     })
-    cancelPendingWrites(keys, true)
-    // A deferred archive would run after the clear and refill history.
-    deleteDeferredArchives(function () {
-      return true
-    })
-    return enqueueHelperJob("clear", {})
   }
 
   // Deferred archives (refused by a full queue) run once the queue drains, so
@@ -2065,16 +2124,16 @@ Item {
   FileView {
     id: settingsFile
     // Bound only after the one-time migration has carried DND over.
-    path: service.stateMigrated ? service.settingsPath : ""
+    path: service.migrationState !== "pending" ? service.settingsPath : ""
     watchChanges: false
     atomicWrites: true
     printErrors: false
     onLoaded: service.loadSettings(text())
-    // First-run: the file doesn't exist yet. Without this branch,
-    // `settingsLoaded` stays false forever and `scheduleSettingsSave` becomes
-    // a no-op — so the file is never created and the DND preference vanishes
-    // on shell restart.
-    onLoadFailed: service.loadSettings("")
+    onLoadFailed: function (error) {
+      // Migration creates first-use settings. A later failed read must never enable writes.
+      if (path && (service.migrationState === "complete" || error !== FileViewError.FileNotFound))
+        service.reportPersistenceError("Could not read notification settings")
+    }
   }
 
   Timer {
@@ -2096,11 +2155,13 @@ Item {
     // FileView can fire onLoaded more than once during startup — the implicit
     // preload when `path` resolves, plus the explicit `settingsFile.reload()`
     // in Component.onCompleted can both end up calling here.
-    if (service.settingsLoaded || !service.stateMigrated)
+    if (service.settingsLoaded || service.migrationState === "pending")
       return
     var parsed = NotificationLogic.parseSettings(raw)
-    if (parsed.error)
-      console.warn("notifications: settings parse failed:", parsed.errorMessage || "")
+    if (parsed.error) {
+      service.reportPersistenceError("Could not read notification settings")
+      return
+    }
 
     if (parsed.dnd !== null) {
       service._hydrating = true
@@ -2108,11 +2169,7 @@ Item {
       service._hydrating = false
     }
 
-    try {
-      service.snoozes = Features.quietState(JSON.parse(raw).snoozes, Date.now())
-    } catch (e) {
-      service.snoozes = ({})
-    }
+    service.snoozes = Features.quietState(parsed.snoozes, Date.now())
     service.settingsLoaded = true
     // Versions before the history moved into its own directory kept every
     // notification in here. Rewrite once so that dead payload doesn't sit in
@@ -2138,7 +2195,7 @@ Item {
     enqueueHelperJob("migrate", {}, function (ok) {
       if (!ok)
         service.reportPersistenceError("Could not prepare the notification state directory")
-      service.stateMigrated = true
+      service.migrationState = ok ? "complete" : "failed"
       service.sweepOrphanImages()
       service.enqueueHelperJob("read", {}, function (readOk, out) {
         if (readOk)
@@ -2149,7 +2206,7 @@ Item {
     })
   }
 
-  Component.onDestruction: if (settingsLoaded)
+  Component.onDestruction: if (settingsSaveTimer.running)
     flushSettings()
 
   // ---------------------------------------------------- IPC
@@ -3197,7 +3254,7 @@ Item {
         right: true
       }
       margins {
-        top: service.barClearance + Style.space(8)
+        top: service.barClearanceFor(service.sharingPromptScreen) + Style.space(8)
         right: Style.space(8)
       }
       implicitWidth: Style.space(390)
@@ -3245,13 +3302,21 @@ Item {
       id: popupWindow
       required property var modelData
       screen: modelData
-      readonly property bool selected: service.targetMonitors.indexOf(screen.name) >= 0
+      // An output can go away (a display that sleeps or is unplugged) before
+      // Variants destroys its window, whose screen is null until then: that
+      // window selects nothing, shows nothing and takes no keyboard.
+      // What depends on the output reads its name, not `screen`: the window
+      // signals screenChanged when it maps, and it maps because the stack got
+      // its first group, which made that binding run again inside its own
+      // write (a binding loop). The name does not change when it maps.
+      readonly property string screenName: screen ? screen.name : ""
+      readonly property bool selected: screenName !== "" && service.targetMonitors.indexOf(screenName) >= 0
       // Keep the surface mapped until the final card finishes fading out.
       visible: selected && (popupColumn.groups.length > 0 || popupColumn.implicitHeight > 0)
       WlrLayershell.namespace: "omarchy-notifications"
       WlrLayershell.layer: WlrLayer.Overlay
       // The output that actually shows the selected card owns the keyboard.
-      readonly property bool takesKeyboard: service.keyboardMode && service.keyboardScreen === screen.name
+      readonly property bool takesKeyboard: service.keyboardMode && screenName !== "" && service.keyboardScreen === screenName
       WlrLayershell.keyboardFocus: takesKeyboard ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
       exclusionMode: ExclusionMode.Ignore
       color: "transparent"
@@ -3264,7 +3329,7 @@ Item {
       mask: Region {
         item: popupColumn
       }
-      readonly property var placement: NotificationLogic.popupPlacement(service.barPosition, service.barClearance, Style.gapsOut)
+      readonly property var placement: NotificationLogic.popupPlacement(service.barPosition, service.barClearanceFor(popupWindow.screenName), Style.gapsOut)
       // Cards that do not fit the screen height wait in the overflow queue, like
       // those past maxVisible. Not while the pointer holds the stack: nothing
       // moves under it, and this runs again when the pointer leaves. Counted
@@ -3289,12 +3354,12 @@ Item {
         id: popupColumn
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screen.name === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0)
+        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName !== "" && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0)
         anchors.rightMargin: popupWindow.placement.margins.right + Style.space(8)
         width: Math.max(1, Math.min(Style.space(service.preferences.width), popupWindow.width - anchors.rightMargin - Style.space(8)))
         spacing: Style.space(8)
         groups: service.displayGroups.filter(function (group) {
-          return service.showsGroupOn(popupWindow.screen.name, group)
+          return popupWindow.screenName !== "" && service.showsGroupOn(popupWindow.screenName, group)
         })
         waiting: service.waitingGroups.length
         onImplicitHeightChanged: Qt.callLater(popupWindow.fitCards)
@@ -3355,6 +3420,7 @@ Item {
           width: popupColumn.width
           app: modelData.app
           appIcon: service.popupImageFor(modelData, "appIcon")
+          desktopEntry: modelData.desktopEntry || ""
           favicon: modelData.favicon || ""
           image: service.popupImageFor(modelData, "image")
           compact: service.preferences.compact
@@ -3370,8 +3436,6 @@ Item {
           urgency: modelData.urgency
           timestamp: modelData.timestamp
           count: modelData.keys.length
-          actions: JSON.parse(modelData.actionsJson || "[]")
-          offers: service.offersFor(modelData)
           copiedCode: service.clipboardCopiedKey === modelData.key ? service.clipboardSecret : ""
           snoozeAvailable: true
           onFeatureRequested: function (kind, value) {
@@ -3386,7 +3450,7 @@ Item {
           function publishHover() {
             if (!modelData)
               return
-            var next = popupWindow.screen.name + "|" + modelData.key
+            var next = popupWindow.screenName + "|" + modelData.key
             // A duplicate can change the representative key without replacing this card.
             if (registeredHoverKey && registeredHoverKey !== next)
               delete service.hoveredKeys[registeredHoverKey]

@@ -11,7 +11,7 @@ import testhost
 from testhost import hostenv
 
 testhost.desktop_opt_in(__file__)
-testhost.session(__file__, 90)
+testhost.session(__file__, 90, display=True)
 base = Path(tempfile.mkdtemp(prefix="foamy-native-motion-"))
 app = base / "app"
 app.mkdir()
@@ -216,3 +216,5 @@ finally:
     proc.stop()
     log.close()
     print("Native evidence:", base)
+# Service.qml saves the captures, so they lie in the copy of the plugin, beside its own PNGs.
+testhost.passed(base, [app / "plugin/entrance.png", app / "plugin/exit.png"])

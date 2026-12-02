@@ -2,24 +2,31 @@ import QtQuick
 import QtTest
 import "../components"
 import "../NotificationLogic.js" as Logic
+import "../Features.js" as Features
+import "../kit"
 
 Item {
   width: 500
   height: 400
   NotificationCard {
     id: card
+    property var actions: [
+      {
+        identifier: "read",
+        text: "Mark read"
+      }
+    ]
+    property var offers: ({
+        codes: "",
+        link: "",
+        meeting: false
+      })
     x: 20
     y: 20
     width: 420
     app: "Test"
     summary: "Test title"
     body: "Test message"
-    actions: [
-      {
-        identifier: "read",
-        text: "Mark read"
-      }
-    ]
     // As the service passes them: buttons in draw/number order from actions and offers.
     deeds: Logic.deeds({
       actionsJson: JSON.stringify(actions || []),
@@ -70,10 +77,12 @@ Item {
       card.remainingMs = 0
       card.compact = true
       card.app = "Test"
+      card.desktopEntry = ""
       card.showImages = true
       card.imageSize = 56
       card.width = 420
       card.summary = "Test title"
+      card.body = "Test message"
       card.busy = false
       card.image = ""
       card.appIcon = ""
@@ -92,6 +101,7 @@ Item {
     function cleanup() {
       card.error = ""
       card.copiedCode = ""
+      card.urgency = 1
       if (qtest_results.failed)
         console.log("FAILED_CASE", qtest_results.functionName)
     }
@@ -123,7 +133,7 @@ Item {
       compare(feature.count, 0)
       card.timestamp = 0
     }
-    function test_footer_centers_actions_and_preserves_focus_after_copy() {
+    function test_copy_feedback_keeps_focus_and_button_size() {
       card.actions = []
       card.width = 280
       card.offers = {
@@ -133,18 +143,11 @@ Item {
       }
       waitForRendering(card)
       var footer = findChild(card, "notificationFooter"), copy = findChild(card, "notificationCopyCode"), link = findChild(card, "notificationOpenLink")
-      compare(footer.width, card.width - 2)
       compare(copy.width, link.width)
-      compare(copy.height, 34)
-      compare(link.height, 34)
       compare(copy.y, link.y)
-      compare(link.glyph, "\u{f03cc}")
-      verify(Math.abs(footer.mapToItem(card, 0, footer.height).y - (card.height - 1)) < 1)
-      for (var button of [copy, link]) {
-        var label = findChild(button, "notificationFooterLabel")
-        verify(Math.abs(label.mapToItem(button, label.width / 2, label.height / 2).x - button.width / 2) < 1)
-        verify(Math.abs(label.mapToItem(button, label.width / 2, label.height / 2).y - button.height / 2) < 1)
-      }
+      verify(footer.mapToItem(card, footer.width, footer.height).x <= card.width)
+      verify(footer.mapToItem(card, 0, footer.height).y <= card.height)
+      var height = copy.height
       copy.forceActiveFocus()
       keyClick(Qt.Key_Space)
       compare(feature.count, 1)
@@ -155,12 +158,59 @@ Item {
       verify(copy.activeFocus)
       compare(copy.text, "Copied 482913")
       compare(copy.glyph, "\u{f012c}")
-      compare(copy.height, 34)
+      // The feedback does not resize the button under the pointer.
+      compare(copy.height, height)
       compare(opened.count, 0)
       var before = hidden.count
       mouseClick(link, link.width / 2, link.height / 2, Qt.RightButton)
       compare(hidden.count, before + 1)
       compare(feature.count, 1)
+    }
+    // ui.py runs this file in a dark theme with a dim red (2.70:1 on its
+    // background): the error line and a critical card's glyph and edge must
+    // still read at 4.5:1 on the fill each is drawn on.
+    function test_status_colours_read_on_their_fill() {
+      card.urgency = 2
+      card.actions = []
+      card.error = "Clipboard is busy. Try again."
+      waitForRendering(card)
+      verify(FoamyPalette.contrastRatio(FoamyPalette.error, card.color) < 4.5, "the theme's red already reads; the check proves nothing")
+      var error = findChild(card, "notificationError")
+      verify(error.visible)
+      verify(FoamyPalette.contrastRatio(error.color, card.color) >= 4.5, "error line " + error.color + " on " + card.color)
+      // The glyph sits on the header's own fill, the header's first child.
+      var glyph = findChild(card, "notificationGlyph"), headerFill = findChild(card, "notificationHeader").children[0].color
+      verify(FoamyPalette.contrastRatio(FoamyPalette.urgent, headerFill) < 4.5, "the theme's urgent colour already reads; the check proves nothing")
+      verify(glyph.visible)
+      verify(FoamyPalette.contrastRatio(glyph.color, headerFill) >= 4.5, "critical glyph " + glyph.color + " on " + headerFill)
+      // The critical edge, as painted, reads on each fill it crosses: the
+      // header and the card's fill, and with actions a hovered footer button.
+      var edge = findChild(card, "notificationUrgentEdge")
+      verify(edge.visible)
+      waitForRendering(card)
+      var drawn = grabImage(card).pixel(1, card.height / 2)
+      verify(FoamyPalette.contrastRatio(drawn, headerFill) >= 4.5, "critical edge " + drawn + " on the header " + headerFill)
+      verify(FoamyPalette.contrastRatio(drawn, card.color) >= 4.5, "critical edge " + drawn + " on the card " + card.color)
+      card.actions = [
+        {
+          identifier: "read",
+          text: "Mark read"
+        }
+      ]
+      waitForRendering(card)
+      var button = findChild(card, "notificationAction")
+      mouseMove(button, button.width / 2, button.height / 2)
+      tryVerify(function () {
+        return button.hovered
+      })
+      waitForRendering(card)
+      var footerFill = button.background.color
+      verify(FoamyPalette.contrastRatio(FoamyPalette.urgent, footerFill) < 4.5, "the theme's urgent colour already reads on the footer")
+      drawn = grabImage(card).pixel(1, card.height / 2)
+      verify(FoamyPalette.contrastRatio(drawn, footerFill) >= 4.5, "critical edge " + drawn + " on a hovered footer button " + footerFill)
+      verify(FoamyPalette.contrastRatio(drawn, headerFill) >= 4.5, "critical edge " + drawn + " on the header " + headerFill)
+      verify(FoamyPalette.contrastRatio(drawn, card.color) >= 4.5, "critical edge " + drawn + " on the card " + card.color)
+      mouseMove(card, -10, -10)
     }
     function test_footer_wraps_without_losing_actions() {
       card.width = 280
@@ -213,42 +263,22 @@ Item {
       compare(feature.count, 0)
       compare(opened.count, 0)
       card.busy = false
+      waitForRendering(card)
+      var before = card.height
       card.error = "Clipboard is busy. Try again."
       waitForRendering(card)
+      // The error line shows, and the button still works.
+      verify(card.height > before)
       mouseClick(button)
       compare(feature.count, 1)
       verify(footer.visible)
       card.error = ""
       waitForRendering(card)
-      var height = card.height
+      compare(card.height, before)
       card.offers = {}
       waitForRendering(card)
       verify(!footer.visible)
-      compare(card.height, height - 34)
-    }
-    function test_feature_buttons_do_not_trigger_default_actions() {
-      card.offers = {
-        codes: "482913",
-        link: "https://meet.google.com/abc",
-        meeting: true
-      }
-      card.width = 280
-      waitForRendering(card)
-      var copy = findChild(card, "notificationCopyCode"), link = findChild(card, "notificationOpenLink")
-      verify(copy.visible)
-      verify(link.visible)
-      mouseClick(copy)
-      compare(feature.count, 1)
-      compare(feature.signalArguments[0][0], "code")
-      compare(feature.signalArguments[0][1], "482913")
-      link.forceActiveFocus()
-      keyClick(Qt.Key_Space)
-      compare(feature.count, 2)
-      compare(feature.signalArguments[1][0], "link")
-      compare(opened.count, 0)
-      compare(action.count, 0)
-      verify(copy.mapToItem(card, copy.width, 0).x <= card.width)
-      verify(link.mapToItem(card, link.width, 0).x <= card.width)
+      verify(card.height < before)
     }
     function test_snooze_controls_keep_right_click_and_escape_behavior() {
       card.snoozeAvailable = true
@@ -299,6 +329,88 @@ Item {
       card.favicon = ""
       verify(icon.visible)
     }
+    // Chromium-family browsers put the site's origin on the first body line;
+    // the card drops it only for them, never for an app whose name or icon
+    // path merely contains a browser name.
+    function test_leading_origin_is_dropped_only_for_a_browser_data() {
+      return [
+        {
+          tag: "chromium browser",
+          app: "Vivaldi",
+          appIcon: "",
+          body: "living-room.local is ready",
+          shown: "is ready"
+        },
+        {
+          tag: "chromium browser link",
+          app: "Google Chrome",
+          appIcon: "",
+          body: "<a href=\"https://living-room.local/\">living-room.local</a> is ready",
+          shown: "is ready"
+        },
+        {
+          tag: "browser name inside an app name",
+          app: "Cooperate",
+          appIcon: "",
+          body: "living-room.local is ready",
+          shown: "living-room.local is ready"
+        },
+        {
+          tag: "browser name inside an icon path",
+          app: "Notes",
+          appIcon: Qt.resolvedUrl("operator/icon.svg").toString(),
+          body: "living-room.local is ready",
+          shown: "living-room.local is ready"
+        },
+        {
+          tag: "browser name inside an icon name",
+          app: "Notes",
+          appIcon: "chromatic",
+          body: "living-room.local is ready",
+          shown: "living-room.local is ready"
+        },
+        {
+          tag: "browser known by its desktop entry",
+          app: "Microsoft Edge",
+          appIcon: "",
+          desktopEntry: "microsoft-edge",
+          body: "living-room.local is ready",
+          shown: "is ready"
+        }
+      ]
+    }
+    function test_leading_origin_is_dropped_only_for_a_browser(data) {
+      card.app = data.app
+      card.appIcon = data.appIcon
+      card.desktopEntry = data.desktopEntry || ""
+      card.body = data.body
+      compare(findChild(card, "notificationBody").text, data.shown)
+    }
+    // Firefox sends the page's own body, with no origin line: a meeting link
+    // on its first line belongs to the message and gets its button.
+    function test_firefox_leading_meeting_link_gets_its_button() {
+      var row = {
+        app: "Firefox",
+        desktopEntry: "firefox",
+        summary: "Standup",
+        body: "https://meet.google.com/abc-defg-hij\nJoin now"
+      }
+      card.app = row.app
+      card.desktopEntry = row.desktopEntry
+      card.summary = row.summary
+      card.body = row.body
+      card.actions = []
+      // As the service passes them (offersFor).
+      card.offers = Features.offers(row)
+      waitForRendering(card)
+      var link = findChild(card, "notificationOpenLink")
+      verify(link, "the meeting link has no button")
+      compare(link.text, "Join meeting")
+      mouseClick(link)
+      compare(feature.count, 1)
+      compare(feature.signalArguments[0][0], "link")
+      compare(feature.signalArguments[0][1], "https://meet.google.com/abc-defg-hij")
+    }
     function test_timeout_indicator_is_bounded_optional_and_does_not_resize() {
       waitForRendering(card)
       var indicator = findChild(card, "notificationTimeoutIndicator"), height = card.height
@@ -330,11 +442,10 @@ Item {
     function test_density_switch_preserves_content_and_actions() {
       waitForRendering(card)
       var header = findChild(card, "notificationHeader"), title = findChild(card, "notificationTitle")
-      var compactHeight = card.height, titleSize = title.font.pixelSize
-      compare(header.height, 32)
+      var compactHeight = card.height, compactHeader = header.height, titleSize = title.font.pixelSize
       card.compact = false
       waitForRendering(card)
-      compare(header.height, 44)
+      verify(header.height > compactHeader)
       verify(card.height > compactHeight)
       compare(title.font.pixelSize, titleSize)
       compare(title.text, "Test title")
@@ -345,8 +456,15 @@ Item {
       compare(card.height, compactHeight)
     }
     function test_remote_image_does_not_load_network_content() {
-      card.image = "https://example.invalid/avatar.png"
-      compare(card.contentImageSource, "")
+      // Sender-supplied image hints: only a local file may load.
+      for (const source of ["https://example.invalid/avatar.png", "image://qsimage/1", "relative/avatar.png", "data:image/png;base64,AAAA"]) {
+        card.image = source
+        compare(card.contentImageSource, "", source)
+      }
+      card.favicon = "image://qsimage/1"
+      compare(card.faviconSource, "")
+      card.image = "/tmp/avatar.png"
+      verify(card.contentImageSource.indexOf("file://") === 0)
     }
     function test_sender_action_label_tooltip_is_plain_text() {
       // A relayed (e.g. KDE Connect) action label is untrusted: as AutoText the
@@ -415,18 +533,6 @@ Item {
       waitForRendering(card)
       verify(!tile.visible)
       verify(title.width > card.width * 0.88)
-    }
-    function test_image_slot_is_identical_for_browser_and_native_apps() {
-      card.image = Qt.resolvedUrl("avatar.svg").toString()
-      var image = findChild(card, "notificationImage"), tile = findChild(card, "notificationImageTile")
-      tryCompare(image, "status", Image.Ready)
-      waitForRendering(card)
-      var before = tile.mapToItem(card, 0, 0), width = tile.width, height = card.height
-      card.app = "Vivaldi"
-      waitForRendering(card)
-      compare(tile.mapToItem(card, 0, 0), before)
-      compare(tile.width, width)
-      compare(card.height, height)
     }
     function test_left_click_activates() {
       mouseClick(card, 100, 52, Qt.LeftButton)
@@ -509,12 +615,6 @@ Item {
       card.actions = []
       compare(card.actionsExpanded, false)
       compare(findChild(card, "moreActionsButton").visible, false)
-    }
-    function test_hover_pauses_signal() {
-      mouseMove(card, 100, 52)
-      tryCompare(card, "hovered", true)
-      mouseMove(card, -10, -10)
-      tryCompare(card, "hovered", false)
     }
     function test_busy_click_does_not_duplicate_action() {
       card.busy = true

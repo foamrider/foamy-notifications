@@ -14,7 +14,9 @@ so no Python is needed. On other CPUs popups still show, but nothing is saved,
 focused or converted from image files, and popups stay on the last known
 monitor. Notification Center is optional.
 File-backed app icons and sender pictures also need `file` and ImageMagick 7
-(`magick`). Missing conversion tools keep the text, actions and icon fallback.
+(`magick`). The image cache requires user extended attributes and Linux file
+leases. When these or the conversion tools are unavailable, notifications keep
+their text, actions and icon fallback.
 
 Sender files are converted outside the shell to PNGs of at most 720 × 720 pixels,
 with the same decoder policy as Notification Center: no delegates or disk pixel
@@ -315,4 +317,4 @@ Provided **as is**, without warranty or guaranteed support. Use at your own risk
 
 Language follows **Omarchy → Setup → Language** on Omarchy 4.5 (shared foamy-kit i18n). Plugin language overrides are no longer used. Missing translations fall back to English.
 
-Translation checks: foamy-kit's `preview/i18n_runtime.py .` checks the catalogs under a live language switch on the installed Omarchy 4.5 shell, and `python3 tests/i18n-runtime.py` checks a notification card's text, numbers and right-to-left order through the same switch. `tests/suite.sh` runs both.
+Translation checks: foamy-kit's `preview/i18n_runtime.py .` checks the catalogs under a live language switch on the installed Omarchy 4.5 shell, and `python3 tests/i18n-runtime.py` checks a notification card's text and right-to-left order through the same switch. `tests/suite.sh` runs both.

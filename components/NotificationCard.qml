@@ -7,6 +7,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "../NotificationLogic.js" as Logic
+import "../BrowserIdentity.js" as BrowserIdentity
 import "../Markup.js" as Markup
 import "../kit"
 
@@ -16,6 +17,7 @@ Rectangle {
   LayoutMirroring.childrenInherit: true
   property string app: ""
   property string appIcon: ""
+  property string desktopEntry: ""
   property string favicon: ""
   readonly property string faviconSource: favicon.indexOf("file://") === 0 ? favicon : ""
   property string image: ""
@@ -32,12 +34,6 @@ Rectangle {
   property int urgency: 1
   property double timestamp: 0
   property int count: 1
-  property var actions: []
-  property var offers: ({
-      codes: "",
-      link: "",
-      meeting: false
-    })
   property bool snoozeAvailable: false
   property string copiedCode: ""
   property bool snoozeExpanded: false
@@ -50,6 +46,9 @@ Rectangle {
   // The theme's [notifications] colours, foamy 1px border.
   readonly property color surface: Commons.Color.notifications.background
   readonly property color ink: Commons.Color.notifications.text
+  readonly property color headerFill: Qt.tint(root.surface, Util.alpha(root.ink, 0.055))
+  readonly property color footerFill: Qt.tint(root.surface, Util.alpha(root.ink, 0.055))
+  readonly property color footerHoverFill: Qt.tint(root.surface, Util.alpha(root.ink, 0.10))
   // Keyboard mode (`omarchy-shell notifications keyboard`): this card has the cursor.
   property bool selected: false
   // Every button in draw/number order (NotificationLogic.deeds).
@@ -89,7 +88,8 @@ Rectangle {
       }
     })
   }
-  readonly property color copiedColor: FoamyPalette.success
+  // Drawn on the footer button's fill; measured on the hovered one, its strongest.
+  readonly property color copiedColor: FoamyPalette.onSurface(FoamyPalette.success, root.footerHoverFill)
   readonly property bool hovered: hover.hovered || actionsExpanded || snoozeExpanded || selected
   readonly property bool hasTitle: summary.trim().length > 0
   readonly property string smallIcon: {
@@ -106,7 +106,8 @@ Rectangle {
     return image.charAt(0) === "/" ? Util.fileUrl(image) : ""
   }
   readonly property string contentImageSource: showImages ? safeImageSource : ""
-  onActionsChanged: actionsExpanded = false
+  readonly property string deedsKey: JSON.stringify(deeds)
+  onDeedsKeyChanged: actionsExpanded = false
   onBusyChanged: if (busy)
     actionsExpanded = false
   Keys.onEscapePressed: {
@@ -155,7 +156,7 @@ Rectangle {
         height: Math.max(parent.height, topLeftRadius * 2)
         topLeftRadius: Math.max(0, root.radius - root.border.width)
         topRightRadius: topLeftRadius
-        color: Qt.tint(root.surface, Util.alpha(root.ink, 0.055))
+        color: root.headerFill
       }
       RowLayout {
         id: header
@@ -191,13 +192,14 @@ Rectangle {
             visible: status === Image.Ready
           }
           Text {
+            objectName: "notificationGlyph"
             anchors.centerIn: parent
             visible: icon.status !== Image.Ready && faviconIcon.status !== Image.Ready
             text: root.glyph || "\u{f009a}"
             textFormat: Text.PlainText
             font.family: root.glyphFamily
             font.pixelSize: FoamyStyle.font.title
-            color: root.urgency === 2 ? Commons.Color.urgent : Commons.Color.accent
+            color: root.urgency === 2 ? FoamyPalette.onSurface(Commons.Color.urgent, root.headerFill) : Commons.Color.accent
           }
         }
         Text {
@@ -313,8 +315,9 @@ Rectangle {
           visible: contentImage.status === Image.Ready
           color: Util.alpha(root.ink, 0.055)
           radius: FoamyStyle.radius
+          clip: true
           // Keep the mask layer stable while asynchronous loading and screen scaling settle.
-          layer.enabled: true
+          layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
           layer.effect: MultiEffect {
             maskEnabled: true
             maskSource: imageMask
@@ -352,10 +355,15 @@ Rectangle {
             elide: Text.ElideRight
           }
           Text {
+            objectName: "notificationBody"
             Layout.fillWidth: true
             visible: text.length > 0
             // Stock 4.5 Markup semantics: decode, escape all, allow b/i/u/s/em/strong/br only.
-            text: Markup.render(Logic.sanitizeBody(root.body, root.app, root.appIcon))
+            text: Markup.render(Logic.sanitizeBody(root.body, BrowserIdentity.browser({
+              app: root.app,
+              appIcon: root.appIcon,
+              desktopEntry: root.desktopEntry
+            })))
             textFormat: Text.StyledText
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.title
@@ -376,7 +384,8 @@ Rectangle {
             required property int modelData
             objectName: "notificationSnooze" + modelData
             text: modelData < 60 ? FoamyI18n.t("%1 min", FoamyI18n.number(modelData)) : FoamyI18n.t("%1 h", FoamyI18n.number(modelData / 60))
-            width: Math.min(implicitWidth, parent.width)
+            // The Flow unparents its buttons while the card is destroyed.
+            width: Math.min(implicitWidth, parent ? parent.width : implicitWidth)
             onClicked: {
               root.snoozeExpanded = false
               root.featureRequested("snooze", String(modelData))
@@ -405,11 +414,13 @@ Rectangle {
         }
       }
       Text {
+        objectName: "notificationError"
         Layout.fillWidth: true
         visible: root.error.length > 0
         text: FoamyI18n.t(root.error)
         textFormat: Text.PlainText
-        color: Commons.Color.urgent
+        // On the card's fill, which a critical notification tints red.
+        color: FoamyPalette.onSurface(FoamyPalette.error, root.color)
         font.family: root.fontFamily
         font.pixelSize: FoamyStyle.font.bodySmall
         wrapMode: Text.Wrap
@@ -454,7 +465,7 @@ Rectangle {
     radius: imageTile.radius
     color: "white"
     visible: false
-    layer.enabled: true
+    layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
   }
 
   component FooterButton: Controls.AbstractButton {
@@ -475,7 +486,7 @@ Rectangle {
     background: Rectangle {
       bottomLeftRadius: footerButton.roundLeft ? Math.max(0, root.radius - 1) : 0
       bottomRightRadius: footerButton.roundRight ? Math.max(0, root.radius - 1) : 0
-      color: Qt.tint(root.surface, Util.alpha(root.ink, footerButton.hovered ? 0.10 : 0.055))
+      color: footerButton.hovered ? root.footerHoverFill : root.footerFill
       Rectangle {
         anchors.top: parent.top
         width: parent.width
@@ -618,10 +629,19 @@ Rectangle {
   }
   Canvas {
     id: urgentEdge
+    objectName: "notificationUrgentEdge"
     visible: root.urgency === 2
     width: Math.max(curveRadius + 1, Style.space(3))
     height: root.height
-    property color accent: Commons.Color.urgent
+    // One colour for the whole stripe, readable on the strictest fill it
+    // crosses: the header, the card's red tint and a hovered footer button.
+    property color accent: {
+      var fills = root.footerActions.length > 0 ? [root.headerFill, root.color, root.footerHoverFill] : [root.headerFill, root.color]
+      var strictest = fills.reduce(function (a, b) {
+        return FoamyPalette.contrastRatio(Commons.Color.urgent, a) <= FoamyPalette.contrastRatio(Commons.Color.urgent, b) ? a : b
+      })
+      return FoamyPalette.onSurface(Commons.Color.urgent, strictest)
+    }
     property real curveRadius: Math.min(root.radius, root.width / 2, root.height / 2)
     onAccentChanged: requestPaint()
     onCurveRadiusChanged: requestPaint()

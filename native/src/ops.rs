@@ -7,7 +7,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use serde_json::{Map, Value, json};
 
-use crate::images::{image_name, legacy_name, normalize_image, sweepable};
+use crate::images::{
+    copy_legacy, image_name, legacy_name, normalize_image, publish_new, remove_generated,
+};
 use crate::paths::{self, PyPath, local_image};
 use crate::pyjson::{self, py_eq, py_str, truthy};
 use crate::{Error, LIMIT, atomic, get, is_key, iterate, list_dir, mkdir_p, remove_missing_ok};
@@ -74,14 +76,20 @@ fn read_prefix(path: &PyPath, limit: usize) -> io::Result<Vec<u8>> {
 
 /// `<key>.json` entries of `folder` (a missing folder has none), the key
 /// matching `[0-9]+-[0-9]+`.
-fn notification_files(folder: &PyPath) -> Vec<(String, PyPath)> {
-    list_dir(folder)
-        .into_iter()
-        .filter_map(|(name, path)| {
-            let stem = std::str::from_utf8(name.strip_suffix(b".json")?).ok()?;
-            is_key(stem).then(|| (stem.to_string(), path))
-        })
-        .collect()
+fn notification_files(folder: &PyPath) -> Result<Vec<(String, PyPath)>, Error> {
+    // Finish enumeration before clear or trim can remove any rows.
+    let mut files = Vec::new();
+    for entry in list_dir(folder)? {
+        let (name, path) = entry?;
+        if let Some(key) = name
+            .strip_suffix(b".json")
+            .and_then(|s| std::str::from_utf8(s).ok())
+            && is_key(key)
+        {
+            files.push((key.to_string(), path));
+        }
+    }
+    Ok(files)
 }
 
 /// The timestamp part of a key as a number, compared without overflow.
@@ -181,6 +189,11 @@ fn normalize_entry(entry: &mut Map<String, Value>, copies: Option<&Value>) -> Re
                 entry.insert(role.into(), Value::String(uri));
             }
             // Failed optional images retain text and actions, never the unsafe original.
+            Err(Error::Os(error)) if error.kind() == io::ErrorKind::Unsupported => {
+                eprintln!(
+                    "foamy.notifications: {role} rejected: image cache operation unsupported"
+                );
+            }
             Err(error) => eprintln!("foamy.notifications: {role} rejected: {}", error.kind()),
         }
     }
@@ -189,13 +202,10 @@ fn normalize_entry(entry: &mut Map<String, Value>, copies: Option<&Value>) -> Re
 }
 
 fn remove_images(key: &str) -> Result<(), Error> {
-    let prefix = format!("{key}-");
-    let (icon, image) = (format!("{key}-appIcon"), format!("{key}-image"));
-    for (name, path) in list_dir(&images()?) {
-        if name.starts_with(prefix.as_bytes())
-            && (name == icon.as_bytes() || name == image.as_bytes() || image_name(&name).is_some())
-        {
-            remove_missing_ok(&path)?;
+    for entry in list_dir(&images()?)? {
+        let (name, path) = entry?;
+        if image_name(&name).is_some_and(|(owner, _)| owner == key) {
+            remove_generated(&path)?;
         }
     }
     Ok(())
@@ -212,7 +222,7 @@ fn drop_keys(keys: &[String]) -> Result<(), Error> {
 }
 
 fn trim_history() -> Result<(), Error> {
-    let mut files = notification_files(&history()?);
+    let mut files = notification_files(&history()?)?;
     newest_first(&mut files);
     for (key, path) in files.iter().skip(HISTORY_LIMIT) {
         remove_missing_ok(path)?;
@@ -290,7 +300,7 @@ pub fn read(data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Error> {
     } else {
         popups()?
     };
-    let mut files = notification_files(&folder);
+    let mut files = notification_files(&folder)?;
     newest_first(&mut files);
     let mut count = 0;
     for (key, path) in files {
@@ -385,18 +395,13 @@ pub fn archive(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Erro
 pub fn delete(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> {
     for key in keys_or_key(data, 2048)? {
         remove_missing_ok(&popups()?.join(&format!("{key}.json")))?;
-        let prefix = format!("{key}-");
-        for (name, path) in list_dir(&images()?) {
-            if name.starts_with(prefix.as_bytes()) {
-                remove_missing_ok(&path)?;
-            }
-        }
+        remove_images(&key)?;
     }
     Ok(())
 }
 
 pub fn clear(_data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> {
-    for (key, path) in notification_files(&history()?) {
+    for (key, path) in notification_files(&history()?)? {
         remove_missing_ok(&path)?;
         remove_images(&key)?;
     }
@@ -412,7 +417,7 @@ pub fn drop(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> 
         let limit = before.to_string();
         let mut keys = Vec::new();
         for folder in [popups()?, history()?] {
-            for (key, _) in notification_files(&folder) {
+            for (key, _) in notification_files(&folder)? {
                 let digits = stamp(&key);
                 if digits.len() < limit.len()
                     || (digits.len() == limit.len() && digits <= limit.as_str())
@@ -430,30 +435,16 @@ pub fn drop(data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> 
 
 pub fn sweep(_data: &Map<String, Value>, _out: &mut Vec<u8>) -> Result<(), Error> {
     // A restart can kill a write between its image copy and its JSON.
-    let images = images()?;
-    if !is_dir(&images) {
-        return Ok(());
-    }
-    for entry in fs::read_dir(images.path())? {
-        let entry = entry?;
-        let name = std::os::unix::ffi::OsStrExt::as_bytes(entry.file_name().as_os_str()).to_vec();
-        let path = images.join_bytes(&name);
-        if name.ends_with(b".tmp") || name.starts_with(b".foamy-") {
-            if is_dir(&path) {
-                // Like shutil.rmtree(ignore_errors=True): a symlink is left alone.
-                if !is_symlink(&path) {
-                    let _ = fs::remove_dir_all(path.path());
-                }
-            } else {
-                remove_missing_ok(&path)?;
-            }
-            continue;
-        }
-        if let Some(key) = sweepable(&name)
-            && !exists(&popups()?.join(&format!("{key}.json")))
-            && !exists(&history()?.join(&format!("{key}.json")))
+    for entry in list_dir(&images()?)? {
+        let (name, path) = entry?;
+        if let Some((key, _)) = image_name(&name)
+            && !popups()?.join(&format!("{key}.json")).path().try_exists()?
+            && !history()?
+                .join(&format!("{key}.json"))
+                .path()
+                .try_exists()?
         {
-            remove_missing_ok(&path)?;
+            remove_generated(&path)?;
         }
     }
     Ok(())
@@ -475,23 +466,21 @@ fn rewrite(
         if let Some(path) = local_image(value)
             && path.parent() == *old_images
         {
-            let uri = new_images.join_bytes(path.name()).as_uri()?;
+            let target = new_images.join_bytes(path.name());
+            // An optional legacy image can be missing or rejected by the copy limit.
+            let known_name =
+                image_name(path.name()).is_some() || legacy_name(path.name()).is_some();
+            let uri = if known_name
+                && fs::symlink_metadata(target.path())
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= crate::images::IMAGE_LIMIT)
+            {
+                target.as_uri()?
+            } else {
+                String::new()
+            };
             row.insert(role.into(), Value::String(uri));
         }
     }
-    Ok(())
-}
-
-fn copy_private(from: &PyPath, to: &PyPath) -> Result<(), Error> {
-    let mut source = File::open(from.path())?;
-    let mut target = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o666)
-        .open(to.path())?;
-    io::copy(&mut source, &mut target)?;
-    fs::set_permissions(to.path(), fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
@@ -503,19 +492,55 @@ fn move_row(
     old_images: &PyPath,
     new_images: &PyPath,
 ) -> Result<bool, Error> {
-    let mut moved = false;
-    if !exists(target) {
-        let raw = read_prefix(path, LIMIT + 1)?;
-        if raw.len() <= LIMIT
-            && let Value::Object(mut row) = pyjson::loads(&raw).map_err(Error::Value)?
-        {
-            rewrite(&mut row, old_images, new_images)?;
-            atomic(target, &line(&Value::Object(row)))?;
-            moved = true;
+    if exists(target) {
+        return Ok(false);
+    }
+    let raw = read_prefix(path, LIMIT + 1)?;
+    if raw.len() > LIMIT {
+        return Ok(false);
+    }
+    let Ok(Value::Object(mut row)) = pyjson::loads(&raw) else {
+        return Ok(false);
+    };
+    rewrite(&mut row, old_images, new_images)?;
+    atomic(target, &line(&Value::Object(row)))?;
+    remove_missing_ok(path)?;
+    Ok(true)
+}
+
+/// A missing settings file is normal on first use. A missing link target must be retried.
+fn settings_entry_exists(path: &PyPath) -> io::Result<bool> {
+    for entry in path.path().ancestors() {
+        match fs::symlink_metadata(entry) {
+            Ok(meta) => {
+                if meta.is_symlink() {
+                    fs::metadata(entry)?;
+                }
+                return Ok(entry == path.path());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
     }
-    remove_missing_ok(path)?;
-    Ok(moved)
+    Ok(false)
+}
+
+/// The old combined settings file could include the entire notification history.
+fn legacy_settings(path: &PyPath) -> Result<Option<Value>, Error> {
+    const SETTINGS_LIMIT: usize = 16 << 20;
+    let raw = match read_prefix(path, SETTINGS_LIMIT + 1) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !settings_entry_exists(path)? => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if raw.len() > SETTINGS_LIMIT {
+        return Err(Error::Value(
+            "Legacy notification settings exceed 16 MiB".into(),
+        ));
+    }
+    pyjson::loads_text(&raw).map(Some).map_err(Error::Value)
 }
 
 /// One-time move of the 4.0 layout Foamy used under omarchy/notifications.
@@ -523,18 +548,53 @@ fn move_row(
 pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Error> {
     private_dirs()?;
     let base = paths::base()?;
-    if exists(&base.join(MARKER)) {
+    let state = base.join("state.json");
+    let migrated = settings_entry_exists(&base.join(MARKER))?;
+    let state_home = paths::state_home()?;
+    let old = state_home.join("omarchy").join("notifications");
+    // Prepare settings before history. A completed migration never imports old values again.
+    if !settings_entry_exists(&state)? {
+        let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
+        if !migrated {
+            match legacy_settings(&state_home.join("omarchy").join("notifications.json"))? {
+                Some(Value::Object(legacy)) => {
+                    carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
+                    if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
+                        carried["snoozes"] = snoozes.clone();
+                    }
+                }
+                None => {
+                    if let Some(quiet) = legacy_settings(&old.join("quiet.json"))? {
+                        let quiet = quiet.as_object().ok_or_else(|| {
+                            Error::Value("Invalid legacy notification settings".into())
+                        })?;
+                        carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
+                    }
+                }
+                Some(_) => return Err(Error::Value("Invalid legacy notification settings".into())),
+            }
+        }
+        let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
+        text.push(b'\n');
+        if !publish_new(&state, &text)? && !settings_entry_exists(&state)? {
+            return Err(Error::Value(
+                "Notification settings changed during migration".into(),
+            ));
+        }
+    }
+    if migrated {
         out.extend_from_slice(&line(&json!({"migrated": false})));
         return Ok(());
     }
-    let state_home = paths::state_home()?;
-    let old = state_home.join("omarchy").join("notifications");
     let (old_images, new_images) = (old.join("images"), images()?);
     let mut moved = 0;
-    if is_dir(&old_images) && !is_symlink(&old_images) {
-        for entry in fs::read_dir(old_images.path())? {
+    // Legacy images are optional even when their source directory cannot be listed.
+    if !is_symlink(&old_images)
+        && let Ok(entries) = fs::read_dir(old_images.path())
+    {
+        for entry in entries.flatten() {
             let name =
-                std::os::unix::ffi::OsStrExt::as_bytes(entry?.file_name().as_os_str()).to_vec();
+                std::os::unix::ffi::OsStrExt::as_bytes(entry.file_name().as_os_str()).to_vec();
             let path = old_images.join_bytes(&name);
             let target = new_images.join_bytes(&name);
             // Hashed PNGs and the older unhashed `<key>-<role>` copies (normalized on first read).
@@ -543,8 +603,7 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
                 && !is_symlink(&path)
                 && !exists(&target)
             {
-                copy_private(&path, &target)?;
-                remove_missing_ok(&path)?;
+                copy_legacy(&path, &target)?;
             }
         }
     }
@@ -552,44 +611,17 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
         if !is_dir(&source_dir) || is_symlink(&source_dir) {
             continue;
         }
-        for (_, path) in notification_files(&source_dir) {
+        for (_, path) in notification_files(&source_dir)? {
             if is_symlink(&path) || !is_file(&path) {
                 continue;
             }
             let target = target_dir.join_bytes(path.name());
-            if let Ok(true) = move_row(&path, &target, &old_images, &new_images) {
+            if move_row(&path, &target, &old_images, &new_images)? {
                 moved += 1;
             }
         }
     }
     trim_history()?;
-    let state = base.join("state.json");
-    if !exists(&state) {
-        let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
-        let legacy = fs::read(state_home.join("omarchy").join("notifications.json").path())
-            .map_err(|e| e.to_string())
-            .and_then(|raw| pyjson::loads_text(&raw));
-        match legacy {
-            Ok(Value::Object(legacy)) => {
-                carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
-                if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
-                    carried["snoozes"] = snoozes.clone();
-                }
-            }
-            Ok(_) => {}
-            Err(_) => {
-                if let Ok(quiet) = fs::read(old.join("quiet.json").path())
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| pyjson::loads_text(&raw))
-                {
-                    carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
-                }
-            }
-        }
-        let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
-        text.push(b'\n');
-        atomic(&state, &text)?;
-    }
     atomic(&base.join(MARKER), b"1\n")?;
     out.extend_from_slice(&line(&json!({"migrated": true, "moved": moved})));
     let _ = out.flush();

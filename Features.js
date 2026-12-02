@@ -21,7 +21,7 @@ function offers(row) {
     var anchor = /<a\b[^>]*href=["']([^"']+)["']/i.exec(body)
     if (anchor) {
       found.link = Security.safeHttpUrl(plain(anchor[1]))
-      found.meeting = ["meet.google.com", "teams.microsoft.com", "teams.live.com", "zoom.us"].indexOf(Security.hostOf(found.link)) >= 0 || /\.zoom\.us$/.test(Security.hostOf(found.link))
+      found.meeting = Detect.MEETING.test(Security.hostOf(found.link))
     }
   }
   return found
