@@ -1,7 +1,7 @@
 //! Sender images: bounded reads and conversion by ImageMagick (`file`
 //! picks the coder) into content-addressed private PNGs of at most 720 px.
 
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use foamy_helper::child::Bounded;
 use foamy_helper::process::Resource;
+use rustix::fs::{Access, CWD, RenameFlags, XattrFlags};
 
 use crate::focus::checked;
 use crate::paths::{self, PyPath};
@@ -91,34 +92,14 @@ fn receipt(file: &File, name: &[u8], data: &[u8]) -> io::Result<String> {
 
 fn mark_generated(file: &File, name: &[u8], data: &[u8]) -> io::Result<()> {
     let value = receipt(file, name, data)?;
-    // SAFETY: the descriptor and both buffers live through the call.
-    if unsafe {
-        libc::fsetxattr(
-            file.as_raw_fd(),
-            RECEIPT.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    rustix::fs::fsetxattr(file, RECEIPT, value.as_bytes(), XattrFlags::empty())?;
     Ok(())
 }
 
 fn verified(file: &File, name: &[u8]) -> bool {
     let mut stored = [0u8; 64];
-    // SAFETY: the destination buffer has exactly the size passed here.
-    let len = unsafe {
-        libc::fgetxattr(
-            file.as_raw_fd(),
-            RECEIPT.as_ptr(),
-            stored.as_mut_ptr().cast(),
-            stored.len(),
-        )
-    };
-    if len != stored.len() as isize {
+    // A longer receipt fails with ERANGE; a shorter one fails the length check.
+    if rustix::fs::fgetxattr(file, RECEIPT, &mut stored[..]).ok() != Some(stored.len()) {
         return false;
     }
     read_image(file)
@@ -126,24 +107,8 @@ fn verified(file: &File, name: &[u8]) -> bool {
 }
 
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL terminated and live through this Linux syscall.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
 }
 
 // The helper has no asynchronous I/O consumer. Ignore the lease-break signal
@@ -234,12 +199,8 @@ fn which(name: &str) -> bool {
             Path::new(std::ffi::OsStr::from_bytes(dir))
         };
         let candidate = dir.join(name);
-        let Ok(c_path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `c_path` is a valid NUL-terminated string for the call.
-        let executable = unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0;
-        executable && fs::metadata(&candidate).is_ok_and(|meta| !meta.is_dir())
+        rustix::fs::access(&candidate, Access::EXEC_OK).is_ok()
+            && fs::metadata(&candidate).is_ok_and(|meta| !meta.is_dir())
     })
 }
 

@@ -10,6 +10,9 @@ foamy-helper = { path = "../kit/rust/foamy-helper", features = ["favicon"] }
 # preserve_order: rows keep their field order, as Python's dicts did;
 # float_roundtrip: floats parse exactly, as Python's float() does.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-# Already in the tree through foamy-helper's favicon feature: getpwuid_r,
-# access(2) and the O_NONBLOCK/O_NOFOLLOW open flags.
+# Already in the tree through foamy-helper's favicon feature: the
+# O_NONBLOCK/O_NOFOLLOW open flags and the file lease (SIGIO, F_SETLEASE).
 libc = "0.2.153"
+# Already in the tree through foamy-helper: safe xattr, renameat2 and
+# access(2) calls.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
