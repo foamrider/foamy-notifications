@@ -55,7 +55,7 @@ helper.write_text(
     "#!"
     + sys.executable
     + """
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 real = str(Path(__file__).with_name('foamy-notifications-helper-real'))
 def stall(flag, started, seconds):
@@ -87,9 +87,15 @@ if sys.argv[1:] == ['serve']:
             event('crash')
             os._exit(1)
         if Path(HANG).exists():
+            # Reply only after TERM, then wait for EOF or the kill fallback.
+            def late_reply(sig, frame):
+                event('late')
+                print(json.dumps({'id': json.loads(line)['id'], 'ok': True}), flush=True)
+            signal.signal(signal.SIGTERM, late_reply)
             event('hang')
-            while True:
-                time.sleep(1)
+            for unexpected in sys.stdin.buffer:
+                event('misdelivered')
+            break
         try:
             job = json.loads(line)
         except ValueError:
@@ -141,6 +147,9 @@ cli = base / "bin"
 cli.mkdir()
 (cli / "hyprctl").write_text('#!/bin/sh\nprintf "[]\\n"\n')
 (cli / "hyprctl").chmod(0o755)
+# The approval prompt needs a named output even in this windowless fixture.
+screens = base / "screens.json"
+screens.write_text(json.dumps({"screens": [{"name": "TEST-1", "width": 1280, "height": 720}]}))
 env = dict(
     os.environ,
     HOME=str(home),
@@ -148,7 +157,7 @@ env = dict(
     XDG_STATE_HOME=str(base / "state"),
     XDG_RUNTIME_DIR=str(runtime),
     PATH=str(cli) + ":" + os.environ["PATH"],
-    QT_QPA_PLATFORM="offscreen",
+    QT_QPA_PLATFORM=f"offscreen:configfile={screens}",
     QT_QUICK_BACKEND="software",
     QT_QPA_PLATFORMTHEME="basic",
     QT_STYLE_OVERRIDE="Fusion",
@@ -661,6 +670,8 @@ try:
         "the work queued behind the hung job runs",
         15,
     )
+    worker_events = [line.split()[0] for line in serve_events.read_text().splitlines()[before:]]
+    assert "late" in worker_events and "misdelivered" not in worker_events, worker_events
     log.flush()
     assert "Notification helper did not answer; restarting it" in (base / "runtime.log").read_text()
     ipc("notifications", "dismissAll")

@@ -403,7 +403,8 @@ later call has the new list):
 "commands": [{"argv": […], "display": "…", "builtIn": true | false}, …]}`,
 the built-in commands first, where `display` is the escaped text the prompt
 shows and `limit` bounds the commands that are not built in. `removeApprovedCommand '{"argv": […]}'` removes
-one and returns `ok`, `missing`, `busy`, `unavailable` (the list could not be
+one. It returns `pending` while the helper saves the removal. The row leaves the list after confirmation.
+Other replies are `missing`, `busy`, `unavailable` (the list could not be
 read) or `invalid`; the argument is an object because `qs ipc call` splits an
 argument written as `[…]`; for a built-in command it stores the removal. No
 IPC call, setting or notification adds an approval or brings a removed

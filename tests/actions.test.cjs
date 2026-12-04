@@ -36,7 +36,7 @@ function fixture() {
  state.actionNow=()=>state.now
  for(const name of ['cancelPendingWrites','retainHistoryAction','releaseHistoryAction','releaseHistoryKeys','releaseHistoryBefore','invokeLiveAction','invokeCenterDefault','centerRow','centerButtons','centerActionList','invokeCenterAction','expireCenterActions','activateGroup','activateSender','siteFocusCandidate','regexLiteral','focusSiteWindow','finishSiteFocus','siteRowFocus','dismissGroup','commitHandled','finishAction','pruneHandledKeys','deleteDeferredArchives','runExecAction',
   'commandRequest','currentCommand','runCommand','checkCommand','finishCheck','launchCommand','approvalListed','openApproval','closeApproval','checkApproval','answerApproval','reportApprovals','acceptApprovals','loadApprovals','approvalList','removeApproval','groupFor','approvalHolds','endCheck','senderWithdrew','advanceLifetimes','pinnedGroup',
-  'approvalsJob','rejectApprovals','retryApprovals','sameNotification','groupHolding','screenShowing','notePointer','clearActivationPointer','pointerLeft','dropRetained']) load(state,name)
+  'approvalsJob','rejectApprovals','retryApprovals','sameNotification','groupHolding','outputForApproval','screenShowing','notePointer','clearActivationPointer','pointerLeft','dropRetained']) load(state,name)
  const row={key:'1-1',keys:['1-1'],originalId:1,app:'Test'}
  // The card on screen: popup clicks resolve their command from it.
  state.displayGroups=[row]
@@ -729,36 +729,41 @@ test('at 100 commands Always allow still brings back a removed built-in, and onl
   f.ready();assert.equal(f.state.answerApproval(f.state.approvalRequest.id,'always'),offered)
  }
 })
-test('a removed built-in asks at once; a rejected file allows no built-in',()=>{
+test('a removed built-in asks again; a rejected file allows no built-in',()=>{
  const {state,jobs,row,launched}=gated({execArgv:JSON.stringify(keybindings)});state.approvedPresets=[keybindings,network]
- assert.equal(state.removeApproval(JSON.stringify({argv:keybindings})),'ok')
+ assert.equal(state.removeApproval(JSON.stringify({argv:keybindings})),'pending')
  assert.deepEqual(kinds(jobs),['revoke']);assert.deepEqual(JSON.parse(jobs[0].payload),{argv:keybindings})
- assert.deepEqual(plain(state.approvedPresets),[network])
- // The helper reads the file the removal wrote.
+ assert.deepEqual(plain(state.approvedPresets),[keybindings,network])
+ // The helper confirms the write before the next click checks the file.
  state.filePresets=[network];state.fileRemoved=[keybindings]
+ jobs.shift().done(true,JSON.stringify({commands:[],presets:[network],removedPresets:[keybindings]}))
+ assert.deepEqual(plain(state.approvedPresets),[network])
  state.activateGroup(row,'default');settle(state,jobs);assert.ok(state.approvalRequest);assert.deepEqual(launched,[])
- // The helper's answer cannot bring a removed built-in back.
- jobs.shift().done(true,JSON.stringify({commands:[],presets:[keybindings,network]}));assert.deepEqual(plain(state.approvedPresets),[network])
  const rejected=gated({execArgv:JSON.stringify(network)});rejected.state.approvedPresets=[keybindings,network];rejected.state.filePresets=[network]
  rejected.state.activateGroup(rejected.row,'default');settle(rejected.state,rejected.jobs,[false,'','unreadable'])
  assert.deepEqual(plain(rejected.state.approvedPresets),[]);assert.equal(rejected.state.approvalsState,'unreadable')
  assert.ok(rejected.state.approvalRequest);assert.deepEqual(rejected.launched,[])
 })
-test('removing an approval takes effect at once; the command asks again',()=>{
+test('a confirmed removal makes the command ask again',()=>{
  const {state,jobs,row,launched}=gated();approve(state,zendesk)
- assert.equal(state.removeApproval(JSON.stringify({argv:zendesk})),'ok')
- assert.deepEqual(plain(state.approvedCommands),[]);assert.deepEqual(kinds(jobs),['revoke']);assert.deepEqual(JSON.parse(jobs[0].payload),{argv:zendesk})
- state.file=[];state.activateGroup(row,'default');settle(state,jobs);assert.ok(state.approvalRequest);assert.deepEqual(launched,[])
- // The helper's answer cannot bring a removed entry back.
- jobs.shift().done(true,JSON.stringify({commands:[zendesk]}));assert.deepEqual(plain(state.approvedCommands),[])
+ assert.equal(state.removeApproval(JSON.stringify({argv:zendesk})),'pending')
+ assert.deepEqual(plain(state.approvedCommands),[zendesk]);assert.deepEqual(kinds(jobs),['revoke']);assert.deepEqual(JSON.parse(jobs[0].payload),{argv:zendesk})
+ state.file=[];jobs.shift().done(true,JSON.stringify({commands:[]}))
+ assert.deepEqual(plain(state.approvedCommands),[])
+ state.activateGroup(row,'default');settle(state,jobs);assert.ok(state.approvalRequest);assert.deepEqual(launched,[])
 })
 test('a removal that was not saved shows the list the file still holds',()=>{
- const {state,jobs}=gated();approve(state,zendesk)
- assert.equal(state.removeApproval(JSON.stringify({argv:zendesk})),'ok')
+ const {state,jobs,events}=gated();approve(state,zendesk)
+ assert.equal(state.removeApproval(JSON.stringify({argv:zendesk})),'pending')
  jobs.shift().done(false,'','')
  assert.deepEqual(kinds(jobs),['approvals'],'the list is read again')
  jobs.shift().done(true,JSON.stringify({commands:[zendesk]}))
  assert.deepEqual(plain(state.approvedCommands),[zendesk]);assert.ok(state.approvalsError)
+ const before=events.filter(e=>e==='poke:approvals').length
+ state.loadApprovals()
+ jobs.shift().done(true,JSON.stringify({commands:[zendesk]}))
+ assert.equal(state.approvalsError,'')
+ assert.equal(events.filter(e=>e==='poke:approvals').length,before+1)
 })
 test('a removal the full queue refused changes nothing: the list stays as the file holds it',()=>{
  const {state,jobs}=gated();approve(state,zendesk);state.refuse=true
@@ -841,18 +846,18 @@ test('an older reply never changes the list after a newer change',()=>{
  // A read that was queued before a removal answers with the entry still there.
  const read=gated();approve(read.state,zendesk,['other'])
  read.state.loadApprovals()
- assert.equal(read.state.removeApproval(JSON.stringify({argv:['other']})),'ok')
+ assert.equal(read.state.removeApproval(JSON.stringify({argv:['other']})),'pending')
  read.jobs.shift().done(true,JSON.stringify({commands:[zendesk,['other']]}))
- assert.deepEqual(plain(read.state.approvedCommands),[zendesk],'the read came before the removal')
+ assert.deepEqual(plain(read.state.approvedCommands),[zendesk,['other']],'the read came before the removal')
  read.jobs.shift().done(true,JSON.stringify({commands:[zendesk]}))
  assert.deepEqual(plain(read.state.approvedCommands),[zendesk])
  // An Always allow saved before a removal: it still runs, the removal stays.
  const save=gated();approve(save.state,['other'])
  save.state.activateGroup(save.row,'default');settle(save.state,save.jobs);save.ready()
  save.state.answerApproval(save.state.approvalRequest.id,'always')
- assert.equal(save.state.removeApproval(JSON.stringify({argv:['other']})),'ok')
+ assert.equal(save.state.removeApproval(JSON.stringify({argv:['other']})),'pending')
  save.jobs.shift().done(true,JSON.stringify({commands:[['other'],zendesk]}))
- assert.deepEqual(plain(save.state.approvedCommands),[],'the save came before the removal')
+ assert.deepEqual(plain(save.state.approvedCommands),[['other']],'the save came before the removal')
  assert.deepEqual(kinds(save.jobs),['revoke','forget'])
  save.jobs.shift().done(true,JSON.stringify({commands:[zendesk]}))
  assert.deepEqual(plain(save.state.approvedCommands),[zendesk])
@@ -953,6 +958,15 @@ test('the prompt opens on the output that was clicked; without a pointer, on the
  assert.equal(state.approvalScreen,'TEST-2');assert.deepEqual(plain(state.approvalOrigin),{x:40,y:60})
  state.closeApproval();state.activateGroup(row,'default');settle(state,jobs)
  assert.equal(state.approvalScreen,'TEST-1');assert.equal(state.approvalOrigin,null,'the pointer is on another output')
+})
+test('the approval follows a card that moves before the helper answers',()=>{
+ const {state,jobs,row}=gated()
+ state.notePointer('TEST-1',40,60,'press')
+ state.activateGroup(row,'default')
+ state.targetMonitors=['TEST-2']
+ settle(state,jobs)
+ assert.equal(state.approvalScreen,'TEST-2')
+ assert.equal(state.approvalOrigin,null)
 })
 test('opened without a click, the origin is where the pointer rests, and none once it left',()=>{
  const {state,jobs,row}=gated()

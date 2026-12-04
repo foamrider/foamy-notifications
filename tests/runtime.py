@@ -1454,9 +1454,9 @@ try:
     wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "withdrawn screenshot cleanup")
     # The user can remove an always-allowed command; only the prompt adds one.
     removed = ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": image_argv}))
-    assert removed == "ok", (removed, approved_commands(), state()["approvalsState"])
+    assert removed == "pending", (removed, approved_commands(), state()["approvalsState"])
     wait_for(lambda: json.loads(approvals_file.read_text())["commands"] == [], "removal is saved")
-    assert approved_commands() == [] and state()["approvedCommands"] == 0
+    wait_for(lambda: approved_commands() == [] and state()["approvedCommands"] == 0, "confirmed removal")
     assert ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": image_argv})) == "missing"
 
     # The built-in commands (README "Always-allowed commands"): allowed with
@@ -1520,7 +1520,7 @@ try:
         asks(argv, "Not built in: " + why)
     # Removed in Settings: asks from now on, also once the file is read again
     # (as at a restart); the removal is in the file.
-    assert ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": keys})) == "ok"
+    assert ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": keys})) == "pending"
     # The IPC call answers before the helper wrote the file.
     wait_for(
         lambda: approvals_file.exists() and json.loads(approvals_file.read_text()).get("removedPresets") == [keys],

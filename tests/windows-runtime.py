@@ -18,9 +18,8 @@ runs nothing, also after a press slid across that button before its
 release; a touch tap far enough away approves with that one tap, also when
 a touch tap opened the prompt (its spot is the origin). The
 window's height limits the prompt (the command box gives way; at 450 px
-approval-render.py state 16 shows it). (Which output the prompt opens on is
-tested in actions.test.cjs: offscreen, a FloatingWindow maps on the output
-at its position, not its own.)"""
+approval-render.py state 16 shows it). Moving the card to another output
+moves its open prompt and resets the pointer origin."""
 
 import json
 import os
@@ -46,12 +45,14 @@ service = (SOURCE / "Service.qml").read_text()
 assert service.count("PanelWindow {") == 2, "Service.qml no longer has its two layer-shell windows"
 service = service.replace("PanelWindow {", "FloatingWindow {")
 service = re.sub(r"\n\s*(WlrLayershell\.\w+|exclusionMode):[^\n]*", "", service)
-# The popup window fills its output; the sharing prompt (not shown here)
-# loses its place at the top right.
+# A floating window maps on the output at its position. Place each popup
+# on its assigned output. The sharing prompt stays hidden in this test.
 for anchors, size in (
     (
         "      anchors {\n        top: true\n        bottom: true\n        left: true\n        right: true\n      }",
-        "      implicitWidth: modelData.width\n      implicitHeight: modelData.height",
+        "      implicitWidth: modelData.width\n      implicitHeight: modelData.height\n"
+        '      Binding { target: popupWindow.contentItem.Window.window; property: "x"; '
+        "value: popupWindow.modelData.x; when: popupWindow.contentItem.Window.window !== null }",
     ),
     (
         "      anchors {\n        top: true\n        right: true\n      }\n      margins {\n"
@@ -114,7 +115,7 @@ ShellRoot {
   function prompt(): string {
    return JSON.stringify(prompts().map(function (entry) {
     var once = find(entry.item, "approval-once"), always = find(entry.item, "approval-always")
-    return { name: entry.name, height: entry.item.height, y: entry.item.mapToItem(null, 0, 0).y,
+    return { name: entry.name, target: notifications.approvalScreen, height: entry.item.height, y: entry.item.mapToItem(null, 0, 0).y,
      maximumHeight: entry.item.maximumHeight, armed: entry.item.armed, seen: entry.item.seen,
      pointerClear: entry.item.pointerClear, origin: notifications.approvalOrigin,
      hint: find(entry.item, "approvalHint").opacity,
@@ -489,6 +490,22 @@ try:
     marker.unlink()
     ipc("notifications", "dismissAll")
     wait_for(lambda: shows(0, 0), "the lookalike and the fillers go")
+
+    # Move an already armed prompt. The new output needs its own pointer origin.
+    send_command("Move the prompt", [sys.executable, str(script), str(marker), "unexpected"])
+    wait_for(lambda: shows(1, 0), "card before changing output")
+    assert ipc("notifications", "invokeLast") == "ok"
+    armed_prompt()
+    move("TEST-1", 100, 100)
+    move("TEST-1", 150, 100)
+    wait_for(lambda: prompt_now() and prompt_now()[0]["pointerClear"], "pointer cleared on TEST-1")
+    configure(monitor="named", monitorName="TEST-2")
+    moved = wait_for(lambda: next((p for p in prompt_now() if p["target"] == "TEST-2"), None), "prompt on TEST-2")
+    assert moved["name"] == "TEST-2" and not moved["pointerClear"], moved
+    nothing_runs("moving the prompt ran the command")
+    ipc("notifications", "dismissAll")
+    configure(monitor="focused")
+    wait_for(lambda: shows(0, 0), "the moved prompt closes")
 
     # Opened by a touch tap on a card's button: the window sees no pointer
     # after the release, so the tap itself is the origin. A second tap at the

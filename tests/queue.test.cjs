@@ -11,7 +11,7 @@ function load(state, name) {
   vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), state)
 }
 function fixture() {
-  const state = vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"), popupFileQueue:[], helper:'/helper', lastError:'', helperUnavailable:false, runningJob:null,
+  const state = vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"), popupFileQueue:[], helper:'/helper', lastError:'', helperUnavailable:false, helperStopping:false, runningJob:null,
     FoamyNative:require('../kit/node-loader.cjs').load('FoamyNative'),
     console:{warn(){}}, runNextPopupFileJob(){}})
   state.service = state
@@ -115,8 +115,16 @@ test('a job in flight has a deadline; past it the hung helper is stopped, so its
   assert.equal(s.helperJobDeadline.running, true, 'the deadline starts with the job')
   s.helperReplied(JSON.stringify({id:sent[0].id, ok:true, out:''}))
   assert.equal(sent.length, 2); assert.equal(s.helperJobDeadline.running, true, 'and again with the next one')
+  const late=[]
+  s.runningJob.done=ok=>late.push(ok)
+  s.popupFileQueue.push({op:'read',payload:'{}'})
+  s.helperProc.signal=()=>{}
+  s.helperKillDeadline={restart(){}}
   s.helperJobLate()
-  assert.equal(s.helperProc.running, false); assert.deepEqual(errors, ['Notification helper did not answer; restarting it'])
+  s.helperReplied(JSON.stringify({id:sent[1].id,ok:true,out:''}))
+  s.runNextPopupFileJob()
+  assert.deepEqual(late,[])
+  assert.equal(sent.length,2); assert.deepEqual(errors, ['Notification helper did not answer; restarting it'])
 })
 
 test('a helper reply hands its failure reason to the job', () => {

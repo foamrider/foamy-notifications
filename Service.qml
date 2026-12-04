@@ -359,7 +359,25 @@ Item {
   readonly property string approvalAlwaysUnavailable: approvalsState === "loading" ? "loading" : approvalsState !== "ready" ? "unreadable" : approvedCommands.length >= NotificationLogic.APPROVED_COMMAND_LIMIT && !(approvalRequest && (NotificationLogic.commandApproved(approvedPresets, approvalRequest.argv) || NotificationLogic.commandApproved(removedPresets, approvalRequest.argv))) ? "full" : ""
   // The output that shows the prompt: the one clicked to open it, else where
   // its card shows, else the first target.
-  readonly property string approvalScreen: approvalRequest ? (approvalRequest.screen || screenShowing(groupHolding(approvalRequest)) || (targetMonitors.length ? targetMonitors[0] : "")) : ""
+  readonly property string approvalScreen: outputForApproval(approvalRequest)
+  function outputForApproval(request) {
+    if (!request)
+      return ""
+    var group = groupHolding(request)
+    if (group)
+      return request.screen && showsGroupOn(request.screen, group) ? request.screen : screenShowing(group)
+    return request.origin === "center" && targetMonitors.length ? targetMonitors[0] : ""
+  }
+  onApprovalScreenChanged: {
+    // A new window has its own pointer coordinates.
+    approvalOrigin = pointerAt && pointerAt.screen === approvalScreen ? {
+      x: pointerAt.x,
+      y: pointerAt.y
+    } : null
+    approvalPointerClear = false
+    if (approvalRequest && !approvalScreen)
+      Qt.callLater(checkApproval)
+  }
   property real approvalPromptHeight: 0
   // The dead zone. A pointer answer approves only once the pointer was seen
   // at least approvalZone px from approvalOrigin, in the prompt's window:
@@ -652,7 +670,7 @@ Item {
 
   // The prompt closes when its notification changes or goes away.
   function checkApproval() {
-    if (approvalRequest && !currentCommand(approvalRequest))
+    if (approvalRequest && (!approvalScreen || !currentCommand(approvalRequest)))
       closeApproval()
   }
 
@@ -725,18 +743,11 @@ Item {
       if (enqueuing)
         return
       var list = ok ? NotificationLogic.parseApprovals(out) : null
-      // A removal's answer never brings the removed command back.
-      if (list && op === "revoke")
-        list = {
-          commands: list.commands.filter(function (entry) {
-            return !NotificationLogic.sameArgv(entry, data.argv)
-          }),
-          presets: list.presets.filter(function (entry) {
-            return !NotificationLogic.sameArgv(entry, data.argv)
-          }),
-          removed: list.removed,
-          allowed: false
-        }
+      // A successful revoke must confirm that the saved list excludes it.
+      if (list && op === "revoke" && (NotificationLogic.commandApproved(list.commands, data.argv) || NotificationLogic.commandApproved(list.presets, data.argv))) {
+        done(null, "still-listed")
+        return
+      }
       // The helper's answer did not hold a valid list: as unsafe as a bad file.
       if (ok && !list)
         reason = "unreadable"
@@ -774,7 +785,7 @@ Item {
   function acceptApprovals(list) {
     approvalsRetry.stop()
     approvalsRetries = 0
-    var changed = JSON.stringify(list.commands) !== JSON.stringify(approvedCommands) || JSON.stringify(list.presets) !== JSON.stringify(approvedPresets) || JSON.stringify(list.removed) !== JSON.stringify(removedPresets) || approvalsState !== "ready"
+    var changed = JSON.stringify(list.commands) !== JSON.stringify(approvedCommands) || JSON.stringify(list.presets) !== JSON.stringify(approvedPresets) || JSON.stringify(list.removed) !== JSON.stringify(removedPresets) || approvalsState !== "ready" || approvalsError !== ""
     approvedCommands = list.commands
     approvedPresets = list.presets
     removedPresets = list.removed
@@ -842,7 +853,7 @@ Item {
   }
 
   // `removeApprovedCommand`: the only change from outside the prompt, and it
-  // can only take an entry away. Takes effect at once.
+  // can only take an entry away. The confirmed list changes on the reply.
   // `entryJson` is {"argv": [...]}, not a bare array: `qs ipc call` splits
   // an argument written as [a,b] into several arguments.
   function removeApproval(entryJson) {
@@ -866,13 +877,7 @@ Item {
     })
     if (!queued)
       return "busy"
-    function other(entry) {
-      return !NotificationLogic.sameArgv(entry, argv)
-    }
-    approvedCommands = approvedCommands.filter(other)
-    approvedPresets = approvedPresets.filter(other)
-    pokeCenter("approvals")
-    return "ok"
+    return "pending"
   }
 
   property string clipboardSecret: ""
@@ -2200,7 +2205,7 @@ Item {
         })
       popupFileQueue = batch
     }
-    if (runningJob || popupFileQueue.length === 0 || helperUnavailable)
+    if (helperStopping || runningJob || popupFileQueue.length === 0 || helperUnavailable)
       return
     if (!helperProc.running) {
       if (!helperRestart.running)
@@ -2217,6 +2222,8 @@ Item {
   }
 
   function helperReplied(line) {
+    if (helperStopping)
+      return
     var reply
     try {
       reply = JSON.parse(line)
@@ -2258,6 +2265,13 @@ Item {
   // (Hyprland 3 s, an image 7 s, the approvals lock 2 s); a job past this
   // hangs, and everything queued behind it (a save, a "handled" record)
   // would wait for ever.
+  property bool helperStopping: false
+  Timer {
+    id: helperKillDeadline
+    interval: 1000
+    onTriggered: if (service.helperStopping && helperProc.running)
+      helperProc.signal(9)
+  }
   property int helperJobDeadlineMs: 30000
   Timer {
     id: helperJobDeadline
@@ -2270,8 +2284,10 @@ Item {
   function helperJobLate() {
     if (!runningJob || !helperProc.running)
       return
+    helperStopping = true
+    helperKillDeadline.restart()
     reportPersistenceError("Notification helper did not answer; restarting it")
-    helperProc.running = false
+    helperProc.signal(15)
   }
 
   // Restarts back off while the helper keeps dying: 1 s, doubling to 60 s,
@@ -2313,6 +2329,7 @@ Item {
       // Before any callback below can queue work (and start the restart timer).
       helperRestart.interval = service.nextHelperRestartDelay(Date.now())
       helperJobDeadline.stop()
+      helperKillDeadline.stop()
       var job = service.runningJob
       service.runningJob = null
       service.runningImageWrite = false
@@ -2326,6 +2343,7 @@ Item {
           job.done(false, "")
         } catch (e) {}
       }
+      service.helperStopping = false
       if (!unavailable)
         helperRestart.start()
     }
