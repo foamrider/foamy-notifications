@@ -194,6 +194,11 @@ Rectangle {
           Text {
             objectName: "notificationGlyph"
             anchors.centerIn: parent
+            // A sender's glyph may be long (64 characters): only about one
+            // shows, so it cannot draw a band like the approval prompt's.
+            width: Math.min(implicitWidth, parent.width * 2)
+            clip: true
+            maximumLineCount: 1
             visible: icon.status !== Image.Ready && faviconIcon.status !== Image.Ready
             text: root.glyph || "\u{f009a}"
             textFormat: Text.PlainText

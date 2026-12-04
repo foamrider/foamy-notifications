@@ -25,5 +25,18 @@
   "Could not open the link. Try again.": "Kunne ikke åpne lenken. Prøv igjen.",
   "Could not copy the code. Check wl-copy and try again.": "Kunne ikke kopiere koden. Kontroller wl-copy og prøv igjen.",
   "This plugin's helper isn't available for this CPU.": "Hjelpeprogrammet til denne utvidelsen er ikke tilgjengelig for denne prosessoren.",
-  "+%1 waiting": "+%1 venter"
+  "+%1 waiting": "+%1 venter",
+  "Run this command?": "Vil du kjøre denne kommandoen?",
+  "A notification asks to run this command on your computer. Run it only if you expected it.": "Et varsel vil kjøre denne kommandoen på datamaskinen din. Kjør den bare hvis du ventet det.",
+  "Always allow: any notification may then run this exact command when you click it, without asking.": "Tillat alltid: da kan ethvert varsel kjøre akkurat denne kommandoen når du klikker på det, uten å spørre.",
+  "Run once": "Kjør én gang",
+  "Always allow": "Tillat alltid",
+  "Cancel": "Avbryt",
+  "This command is too long to show in full, so it cannot be run from a notification.": "Kommandoen er for lang til å vises i sin helhet, så den kan ikke kjøres fra et varsel.",
+  "Could not save the approval. Try again or choose Run once.": "Kunne ikke lagre godkjenningen. Prøv igjen eller velg Kjør én gang.",
+  "Always allow is not available: the list of always-allowed commands could not be read.": "Tillat alltid er ikke tilgjengelig: listen over alltid tillatte kommandoer kunne ikke leses.",
+  "Always allow is not available: the list of always-allowed commands is full. Remove one in the Notification Center settings.": "Tillat alltid er ikke tilgjengelig: listen over alltid tillatte kommandoer er full. Fjern en i innstillingene til varselsenteret.",
+  "Scroll to the end of the command to run it.": "Rull til slutten av kommandoen for å kjøre den.",
+  "Move the pointer, or tap another spot, to use these buttons.": "Flytt pekeren, eller trykk et annet sted, for å bruke knappene.",
+  "Command approval": "Godkjenning av kommando"
 }
