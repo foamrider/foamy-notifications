@@ -40,7 +40,9 @@ function withHelper(state) {
   const sent = []
   state.helperProc = {running:true, write(line) { sent.push(JSON.parse(line)) }}; state.helperRestart = {running:false, start() {}}
   state.runningJob = null; state.nextJobId = 0; state.acceptNormalizedImages = () => {}; state.deferredMoves = {}
-  load(state, 'runNextPopupFileJob'); load(state, 'helperReplied')
+  // The deadline of the job in flight: `running` while one is out.
+  state.helperJobDeadline = {running:false, restart() { this.running = true }, stop() { this.running = false }}
+  load(state, 'runNextPopupFileJob'); load(state, 'helperReplied'); load(state, 'helperJobLate')
   return sent
 }
 
@@ -100,6 +102,21 @@ test('coalescing and cancellation preserve callback, read and cleanup barriers',
   assert.equal(s.popupFileQueue.length, 2)
   assert.equal(s.popupFileQueue[0].op, 'read')
   assert.equal(s.popupFileQueue[1].op, 'delete')
+})
+
+test('a job in flight has a deadline; past it the hung helper is stopped, so its exit fails the job', () => {
+  const s = fixture()
+  const sent = withHelper(s), errors = []
+  s.reportPersistenceError = message => errors.push(message)
+  s.helperJobLate()
+  assert.equal(s.helperProc.running, true, 'nothing in flight, nothing to stop')
+  s.popupFileQueue = [{op:'approve', payload:'{}', done() {}}, {op:'forget', payload:'{}', done() {}}]
+  s.runNextPopupFileJob()
+  assert.equal(s.helperJobDeadline.running, true, 'the deadline starts with the job')
+  s.helperReplied(JSON.stringify({id:sent[0].id, ok:true, out:''}))
+  assert.equal(sent.length, 2); assert.equal(s.helperJobDeadline.running, true, 'and again with the next one')
+  s.helperJobLate()
+  assert.equal(s.helperProc.running, false); assert.deepEqual(errors, ['Notification helper did not answer; restarting it'])
 })
 
 test('a helper reply hands its failure reason to the job', () => {
@@ -445,4 +462,19 @@ test('helper restarts back off from 1 s to 60 s and reset after a stable run', (
   s.helperStartedAt = now; now += 30000
   assert.equal(s.nextHelperRestartDelay(now), 1000)
   s.helperStartedAt = now + 1000; assert.equal(s.nextHelperRestartDelay(now + 1010), 2000, 'a quick death after it doubles again')
+})
+
+test('the older click names answer "invoked" for a click Foamy took; the new names say what happens', () => {
+  for (const result of ['checking', 'approval', 'invoked', 'busy', 'unavailable', 'invalid']) {
+    const s = fixture()
+    load(s, 'olderCenterResult')
+    s.invokeCenterDefault = () => result; s.invokeCenterAction = () => result
+    // An older center takes anything but invoked and busy as a failure and
+    // then opens the picture or focuses the app itself.
+    const older = ['checking', 'approval'].includes(result) ? 'invoked' : result
+    assert.equal(loadIpc(s, 'invokeDefault')('1-1'), older, result)
+    assert.equal(loadIpc(s, 'invokeCenterAction')('1-1', '0'), older, result)
+    assert.equal(loadIpc(s, 'invokeDefaultWithApproval')('1-1'), result)
+    assert.equal(loadIpc(s, 'invokeCenterActionWithApproval')('1-1', '0'), result)
+  }
 })

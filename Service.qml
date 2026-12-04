@@ -304,25 +304,575 @@ Item {
     }
   }
 
-  // An omarchy-notification-send --action button. Its argv runs like the click
-  // command: handling is persisted first, because the command may restart the shell.
+  // An omarchy-notification-send --action button: its argv goes through the
+  // approval gate like the click command (runCommand).
   function runExecAction(group, index) {
-    var actions = NotificationLogic.parseExecActions(group.execActions)
-    if (!actions || !(index >= 0 && index < actions.length)) {
+    var request = commandRequest("popup", group, group.keys, "exec", index)
+    if (!request) {
       finishAction(group.key, "This action is no longer available.")
       return
     }
-    var row = Object.assign({}, group)
-    var keys = group.keys.slice()
+    runCommand(request, "")
+  }
+
+  // ---------------------------------------------------- command approval
+  //
+  // Any program that may send a notification can attach a command to it: the
+  // click command (omarchy-exec-argv) and --action buttons (omarchy-actions).
+  // Showing a notification is no permission to run commands, so such a command
+  // runs only when the user approved that exact argv: once, in the prompt, or
+  // always (approvedCommands, kept by the helper in approved-commands.json).
+  // Every path that runs one goes through runCommand; it is the only caller
+  // of Util.execArgv. The sender's own actions, links, codes and app focus
+  // need no approval. README "Commands from notifications".
+  // The always-allowed argvs, as the helper last reported them, for Settings
+  // and the prompt only: the user's (Always allow, or their own edit of the
+  // file), the built-in ones the user did not remove (the helper's
+  // approvals::PRESETS) and those they removed. No run is decided from
+  // these: the helper confirms each click from the file (checkCommand).
+  property var approvedCommands: []
+  property var approvedPresets: []
+  property var removedPresets: []
+  // "loading", "ready" or "unreadable" (approved-commands.json could not be
+  // read: Always allow is off until it is fixed).
+  property string approvalsState: "loading"
+  property string approvalsError: ""
+  // The open prompt: commandRequest() plus `id`, or null. One at a time; a new
+  // request replaces it.
+  property var approvalRequest: null
+  property double approvalSerial: 0
+  // The prompt's controls work only after approvalArmMs (longer than a double
+  // click), and approving only once the whole command was on screen.
+  property bool approvalArmed: false
+  property bool approvalSeen: false
+  property bool approvalSaving: false
+  property bool approvalSaveFailed: false
+  // The keyboard's control on the prompt: 0 Run once, 1 Always allow, 2 Cancel.
+  property int approvalChoice: 2
+  readonly property int approvalArmMs: 750
+  readonly property var approvalDisplay: approvalRequest ? NotificationLogic.commandDisplay(approvalRequest.argv) : ({
+      text: "",
+      fits: true
+    })
+  // "" when Always allow is offered, else why not (CommandApproval.alwaysUnavailable).
+  // A built-in command needs no free entry: Always allow only takes its removal back.
+  readonly property string approvalAlwaysUnavailable: approvalsState === "loading" ? "loading" : approvalsState !== "ready" ? "unreadable" : approvedCommands.length >= NotificationLogic.APPROVED_COMMAND_LIMIT && !(approvalRequest && (NotificationLogic.commandApproved(approvedPresets, approvalRequest.argv) || NotificationLogic.commandApproved(removedPresets, approvalRequest.argv))) ? "full" : ""
+  // The output that shows the prompt: the one clicked to open it, else where
+  // its card shows, else the first target.
+  readonly property string approvalScreen: approvalRequest ? (approvalRequest.screen || screenShowing(groupHolding(approvalRequest)) || (targetMonitors.length ? targetMonitors[0] : "")) : ""
+  property real approvalPromptHeight: 0
+  // The dead zone. A pointer answer approves only once the pointer was seen
+  // at least approvalZone px from approvalOrigin, in the prompt's window:
+  // where the pointer was when the prompt opened, else (it was not in that
+  // window) the first place it is seen there after. A move or a press
+  // counts; a release does not (the release of the click that opened the
+  // prompt). So a second click, or a click on a card's button that the
+  // prompt now covers, at the same place never approves; a press far
+  // enough away approves at once. The keyboard is not affected.
+  readonly property int approvalZone: 32
+  property var approvalOrigin: null
+  property bool approvalPointerClear: false
+  // The last press in a popup window ({screen, x, y}, moved with the pointer
+  // until its release): the activation that may open a prompt. Cleared once
+  // its release is handled.
+  property var activationPointer: null
+  // Where the pointer is ({screen, x, y} in that popup window), null when
+  // it is in none.
+  property var pointerAt: null
+  // Each helper job that reads or changes the list has a number, which only
+  // goes up; only the reply to the newest one sets the list, so an older
+  // reply that arrives after a newer change (a removal) cannot undo it.
+  property double approvalsIssued: 0
+  // The click whose command waits for the helper's answer ({id, request,
+  // screen}), one at a time. Its answer counts only while it is this one
+  // (`id` only goes up) and within approvalCheckMs: a late one asks.
+  property var approvalCheck: null
+  property double approvalChecks: 0
+  readonly property int approvalCheckMs: 2000
+  Timer {
+    id: approvalCheckLate
+    interval: service.approvalCheckMs
+    onTriggered: if (service.approvalCheck)
+      service.finishCheck(service.approvalCheck.id, false)
+  }
+  // A read that failed for a reason other than the file (the queue was full,
+  // the helper restarted) is tried again, with a growing delay.
+  property int approvalsRetries: 0
+  Timer {
+    id: approvalsRetry
+    onTriggered: service.loadApprovals()
+  }
+  Timer {
+    id: approvalArm
+    interval: service.approvalArmMs
+    onTriggered: service.approvalArmed = true
+  }
+
+  // A notification's command: `origin` "popup" (a card on screen; `row` is its
+  // group) or "center" (centerRow), `kind` "default" (the click) or "exec"
+  // (--action button `index`). Null when the row carries no such command.
+  function commandRequest(origin, row, keys, kind, index) {
+    var actions = kind === "exec" ? NotificationLogic.parseExecActions(row.execActions) : null
+    var argv = kind === "default" ? NotificationLogic.parseExecArgv(row.execArgv) : actions && index >= 0 && index < actions.length ? actions[index].argv : null
+    if (!argv)
+      return null
+    return {
+      origin: origin,
+      key: row.key,
+      keys: keys.slice(),
+      kind: kind,
+      index: index,
+      argv: argv,
+      fingerprint: NotificationLogic.popupFingerprint(row),
+      row: Object.assign({}, row)
+    }
+  }
+
+  // The request as its notification is now, or null when that notification is
+  // gone, changed in any way the card draws, or carries another command.
+  function currentCommand(request) {
+    var group = request.origin === "center" ? null : groupHolding(request)
+    var row = request.origin === "center" ? centerRow(request.key) : group ? Object.assign({}, group) : null
+    var keys = request.origin === "center" ? [request.key] : group ? group.keys : []
+    if (!row)
+      return null
+    // A merged duplicate makes the newest key the group's: same card, same command.
+    row.key = group ? group.key : request.key
+    var now = commandRequest(request.origin, row, keys, request.kind, request.index)
+    if (!now || now.fingerprint !== request.fingerprint || !NotificationLogic.sameArgv(now.argv, request.argv))
+      return null
+    return now
+  }
+
+  // The gate. Without `grant` the helper is asked whether the file allows
+  // that exact argv now (checkCommand): the command runs only when it says
+  // so, else the prompt opens. `grant` ("once" or "always") comes only from
+  // the prompt (answerApproval). A command that runs has its handling
+  // persisted first: it may restart the shell.
+  // Returns "invoked", "checking" (the helper answers; then it runs or the
+  // prompt opens), "approval", "busy" or "unavailable".
+  function runCommand(request, grant) {
+    var current = request ? currentCommand(request) : null
+    if (!current) {
+      if (request && sameNotification(approvalRequest, request))
+        closeApproval()
+      return "unavailable"
+    }
+    if (busyKeys[current.key])
+      return "busy"
+    if (!grant)
+      return checkCommand(current)
+    launchCommand(current)
+    return "invoked"
+  }
+
+  // Asks the helper, through the job queue, whether the file as it is now
+  // allows `request`'s argv. Anything but a yes in time asks: not allowed, a
+  // rejected file, the helper busy, unavailable or late, a full queue.
+  function checkCommand(request) {
+    if (approvalCheck)
+      return "busy"
+    var id = ++approvalChecks
+    approvalCheck = {
+      id: id,
+      request: request,
+      pointer: request.origin === "popup" ? activationPointer : null
+    }
+    approvalCheckLate.restart()
+    var queued = approvalsJob("allowed", {
+      argv: request.argv.slice()
+    }, function (list) {
+      service.finishCheck(id, !!list && list.allowed === true)
+    })
+    if (!queued) {
+      finishCheck(id, false)
+      return "approval"
+    }
+    return "checking"
+  }
+
+  // The helper's answer for the check `id`: run, or open the prompt. Nothing
+  // happens for a check that was replaced or answered late, or a
+  // notification that changed or went away meanwhile.
+  function finishCheck(id, granted) {
+    var check = approvalCheck
+    if (!check || check.id !== id)
+      return
+    endCheck()
+    var current = currentCommand(check.request)
+    if (!current || busyKeys[current.key])
+      return
+    if (granted)
+      launchCommand(current)
+    else
+      openApproval(current, check.pointer)
+  }
+
+  // No check is open any more: its card may expire or give way again.
+  function endCheck() {
+    approvalCheck = null
+    approvalCheckLate.stop()
+    scheduleRebuild()
+  }
+
+  // The sender withdrew the notification `key` (CloseNotification): what it
+  // asked to run is taken back. Its open prompt closes, and an open check
+  // ends, so nothing runs and no prompt opens; the card may stay.
+  function senderWithdrew(key) {
+    var closed = {
+      key: key,
+      keys: [key]
+    }
+    if (sameNotification(approvalRequest, closed))
+      closeApproval()
+    if (approvalCheck && sameNotification(approvalCheck.request, closed))
+      endCheck()
+  }
+
+  function launchCommand(current) {
+    if (sameNotification(approvalRequest, current))
+      closeApproval()
     var busy = Object.assign({}, busyKeys)
-    busy[row.key] = true
+    busy[current.key] = true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
-    var argv = actions[index].argv
-    commitHandled(row, keys, function () {
+    var argv = current.argv.slice()
+    commitHandled(current.row, current.keys, function () {
       Util.execArgv(argv)
     })
+  }
+
+  // Whether Settings lists `argv` (removeApproval). Never a reason to run it.
+  function approvalListed(argv) {
+    return NotificationLogic.commandApproved(approvedCommands, argv) || NotificationLogic.commandApproved(approvedPresets, argv)
+  }
+
+  // Whether two requests are for the same notification (or duplicate group).
+  function sameNotification(a, b) {
+    if (!a || !b)
+      return false
+    return a.key === b.key || a.keys.indexOf(b.key) >= 0 || b.keys.indexOf(a.key) >= 0
+  }
+
+  // The card group that holds the request's notification: its key changes
+  // when a new identical duplicate merges into it.
+  function groupHolding(request) {
+    if (!request)
+      return null
+    for (const group of displayGroups) {
+      if (group.key === request.key || group.keys.indexOf(request.key) >= 0)
+        return group
+    }
+    return null
+  }
+
+  // Every pointer press, release and move in a popup window (window
+  // coordinates; `phase` "press", "release" or "move"). A press is seen
+  // before the item under it handles it, a release after: the click a card
+  // handles on release finds its press in activationPointer, which goes once
+  // that release was handled. A release is never a dead-zone observation:
+  // the release of the click that opened the prompt is not a new place.
+  function notePointer(screen, x, y, phase) {
+    pointerAt = {
+      screen: screen,
+      x: x,
+      y: y
+    }
+    if (phase === "press" || activationPointer && activationPointer.screen === screen && phase === "move")
+      activationPointer = {
+        screen: screen,
+        x: x,
+        y: y
+      }
+    else if (phase === "release") {
+      Qt.callLater(clearActivationPointer)
+      return
+    }
+    if (!approvalRequest || approvalPointerClear || screen !== approvalScreen)
+      return
+    if (!approvalOrigin)
+      approvalOrigin = {
+        x: x,
+        y: y
+      }
+    else if (Math.hypot(x - approvalOrigin.x, y - approvalOrigin.y) >= approvalZone)
+      approvalPointerClear = true
+  }
+  function clearActivationPointer() {
+    activationPointer = null
+  }
+  // The pointer left the popup window on `screen`.
+  function pointerLeft(screen) {
+    if (pointerAt && pointerAt.screen === screen)
+      pointerAt = null
+  }
+
+  // Opens the prompt for `request`. `pointer` ({screen, x, y}) is the click
+  // that opened it, null when no pointer did: the prompt shows on its output.
+  function openApproval(request, pointer) {
+    // The prompt reports when the whole command was on screen; the same
+    // command asked again keeps that.
+    if (!approvalRequest || !NotificationLogic.sameArgv(approvalRequest.argv, request.argv))
+      approvalSeen = false
+    approvalRequest = Object.assign({
+      id: ++approvalSerial,
+      screen: pointer ? pointer.screen : ""
+    }, request)
+    // The dead zone is around where the pointer is now, when it is in the
+    // prompt's window; else around the click that opened it (a touch tap
+    // leaves the window on its release, before the helper answers).
+    var at = pointerAt && pointerAt.screen === approvalScreen ? pointerAt : pointer && pointer.screen === approvalScreen ? pointer : null
+    approvalOrigin = at ? {
+      x: at.x,
+      y: at.y
+    } : null
+    approvalPointerClear = false
+    approvalArmed = false
+    // A new prompt is never saving: a pending Always allow belongs to the old one.
+    approvalSaving = false
+    approvalSaveFailed = false
+    approvalChoice = 2
+    approvalArm.restart()
+    // The card stays while its prompt is open (pinnedGroup, no expiry).
+    scheduleRebuild()
+  }
+
+  function closeApproval() {
+    if (!approvalRequest)
+      return
+    approvalRequest = null
+    approvalArm.stop()
+    approvalArmed = false
+    approvalSaving = false
+    if (keyboardMode)
+      stopKeyboard()
+    scheduleRebuild()
+  }
+
+  // The prompt closes when its notification changes or goes away.
+  function checkApproval() {
+    if (approvalRequest && !currentCommand(approvalRequest))
+      closeApproval()
+  }
+
+  // The user's answer on the prompt `id`: "once", "always" or "decline".
+  // Only the prompt's controls call this; `byPointer` when they were clicked
+  // (the dead zone applies), not for the keyboard.
+  function answerApproval(id, choice, byPointer) {
+    var request = approvalRequest
+    if (!request || request.id !== id)
+      return false
+    // Cancel always works, also while Always allow is being saved: the
+    // saved approval then stays, but the command does not run.
+    if (choice === "decline") {
+      closeApproval()
+      return true
+    }
+    if (approvalSaving || !approvalArmed || !approvalSeen || !approvalDisplay.fits || (choice !== "once" && choice !== "always"))
+      return false
+    if (byPointer && !approvalPointerClear)
+      return false
+    if (choice === "once")
+      return runCommand(request, "once") === "invoked"
+    if (approvalAlwaysUnavailable)
+      return false
+    // Nothing is stored for a notification that changed or went away.
+    if (!currentCommand(request)) {
+      closeApproval()
+      return false
+    }
+    approvalSaving = true
+    approvalSaveFailed = false
+    var queued = approvalsJob("approve", {
+      argv: request.argv.slice()
+    }, function (list, reason) {
+      var open = !!service.approvalRequest && service.approvalRequest.id === id
+      if (open)
+        service.approvalSaving = false
+      if (!list) {
+        service.reportApprovals(reason === "full" ? "The always-allowed commands are full" : "Could not save the approved command")
+        if (open)
+          service.approvalSaveFailed = true
+        // The file may hold more than the list shown (an earlier save whose
+        // answer this one replaced): show what it holds.
+        if (reason !== "unreadable")
+          service.loadApprovals()
+        return
+      }
+      // Stored. It runs only while its prompt is still open: Cancel, or a
+      // newer prompt, came first otherwise.
+      if (open)
+        service.runCommand(request, "always")
+    })
+    if (!queued) {
+      approvalSaving = false
+      approvalSaveFailed = true
+    }
+    return queued
+  }
+
+  // Queues `op` for approved-commands.json. `done(list, reason)` gets the
+  // checked list, or null and the helper's reason. Only the newest job's
+  // reply sets approvedCommands; a rejected file drops every grant whatever
+  // the order, since approving nothing is always safe. False when the queue
+  // refused the job (done is not called then).
+  function approvalsJob(op, data, done) {
+    var seq = ++approvalsIssued
+    var enqueuing = true
+    var queued = enqueueHelperJob(op, data, function (ok, out, reason) {
+      // A refusal calls back before enqueueHelperJob returns: the caller handles it.
+      if (enqueuing)
+        return
+      var list = ok ? NotificationLogic.parseApprovals(out) : null
+      // A removal's answer never brings the removed command back.
+      if (list && op === "revoke")
+        list = {
+          commands: list.commands.filter(function (entry) {
+            return !NotificationLogic.sameArgv(entry, data.argv)
+          }),
+          presets: list.presets.filter(function (entry) {
+            return !NotificationLogic.sameArgv(entry, data.argv)
+          }),
+          removed: list.removed,
+          allowed: false
+        }
+      // The helper's answer did not hold a valid list: as unsafe as a bad file.
+      if (ok && !list)
+        reason = "unreadable"
+      if (!list && reason === "unreadable")
+        service.rejectApprovals("Cannot read the always-allowed commands; none are allowed")
+      else if (list && seq === service.approvalsIssued)
+        service.acceptApprovals(list)
+      done(list, reason || "")
+    })
+    enqueuing = false
+    return queued
+  }
+
+  // approved-commands.json was rejected (helper reason "unreadable"): nothing
+  // is always allowed until the user fixes or removes it.
+  function rejectApprovals(message) {
+    approvalsRetry.stop()
+    // Each click checks the file again: the center hears only of a change,
+    // not of every identical failure (it reads the list again each time).
+    var changed = approvalsState !== "unreadable" || approvalsError !== message || approvedCommands.length > 0 || approvedPresets.length > 0 || removedPresets.length > 0
+    approvedCommands = []
+    approvedPresets = []
+    removedPresets = []
+    approvalsState = "unreadable"
+    reportApprovals(message)
+    if (changed)
+      pokeCenter("approvals")
+  }
+
+  function reportApprovals(message) {
+    approvalsError = message
+    reportPersistenceError(message)
+  }
+
+  function acceptApprovals(list) {
+    approvalsRetry.stop()
+    approvalsRetries = 0
+    var changed = JSON.stringify(list.commands) !== JSON.stringify(approvedCommands) || JSON.stringify(list.presets) !== JSON.stringify(approvedPresets) || JSON.stringify(list.removed) !== JSON.stringify(removedPresets) || approvalsState !== "ready"
+    approvedCommands = list.commands
+    approvedPresets = list.presets
+    removedPresets = list.removed
+    approvalsState = "ready"
+    approvalsError = ""
+    if (changed)
+      pokeCenter("approvals")
+  }
+
+  // Reads the list again. `failure`, when given, is what went wrong before
+  // (an unsaved removal); it stays reported once the list is shown.
+  function loadApprovals(failure) {
+    var queued = approvalsJob("approvals", {}, function (list, reason) {
+      if (list) {
+        if (failure) {
+          service.reportApprovals(failure)
+          service.pokeCenter("approvals")
+        }
+        return
+      }
+      if (reason !== "unreadable")
+        service.retryApprovals()
+    })
+    if (!queued)
+      retryApprovals()
+  }
+
+  // The list could not be read for a reason other than the file: approve
+  // nothing meanwhile, and read it again after 1, 2, 4 … at most 60 s.
+  function retryApprovals() {
+    // No helper for this CPU, or it cannot start: nothing to wait for.
+    if (helperUnavailable) {
+      rejectApprovals(FoamyNative.UNAVAILABLE_TEXT)
+      return
+    }
+    if (approvalsState !== "loading" || approvedCommands.length || approvedPresets.length)
+      pokeCenter("approvals")
+    approvedCommands = []
+    approvedPresets = []
+    removedPresets = []
+    approvalsState = "loading"
+    approvalsRetry.interval = Math.min(60000, 1000 * Math.pow(2, approvalsRetries))
+    approvalsRetries = Math.min(approvalsRetries + 1, 6)
+    approvalsRetry.restart()
+  }
+
+  // `approvedCommands` IPC: each always-allowed argv with its prompt
+  // display, the built-in ones first (`builtIn`). `limit` bounds the user's.
+  function approvalList() {
+    function entry(builtIn) {
+      return function (argv) {
+        return {
+          argv: argv,
+          display: NotificationLogic.commandDisplay(argv).text,
+          builtIn: builtIn
+        }
+      }
+    }
+    return {
+      state: approvalsState,
+      error: approvalsError,
+      limit: NotificationLogic.APPROVED_COMMAND_LIMIT,
+      commands: approvedPresets.map(entry(true)).concat(approvedCommands.map(entry(false)))
+    }
+  }
+
+  // `removeApprovedCommand`: the only change from outside the prompt, and it
+  // can only take an entry away. Takes effect at once.
+  // `entryJson` is {"argv": [...]}, not a bare array: `qs ipc call` splits
+  // an argument written as [a,b] into several arguments.
+  function removeApproval(entryJson) {
+    var argv = null, entry = null
+    try {
+      entry = JSON.parse(String(entryJson || ""))
+      argv = entry && typeof entry === "object" && !Array.isArray(entry) ? entry.argv : null
+    } catch (e) {
+      return "invalid"
+    }
+    if (!Array.isArray(argv) || approvalsState !== "ready")
+      return approvalsState === "ready" ? "invalid" : "unavailable"
+    if (!approvalListed(argv))
+      return "missing"
+    var queued = approvalsJob("revoke", {
+      argv: argv
+    }, function (list, reason) {
+      // Show what the file holds now rather than a removal that was not saved.
+      if (!list && reason !== "unreadable")
+        service.loadApprovals("Could not save the change to the always-allowed commands")
+    })
+    if (!queued)
+      return "busy"
+    function other(entry) {
+      return !NotificationLogic.sameArgv(entry, argv)
+    }
+    approvedCommands = approvedCommands.filter(other)
+    approvedPresets = approvedPresets.filter(other)
+    pokeCenter("approvals")
+    return "ok"
   }
 
   property string clipboardSecret: ""
@@ -472,10 +1022,12 @@ Item {
       return job.notification === notification
     })
     if (key) {
-      delete retainedHistory[key]
+      dropRetained(key)
       delete liveKeys[originalId]
       delete liveRefs[originalId]
       cancelPendingWrites([key])
+      // A prompt opened from this notification's live command closes.
+      Qt.callLater(checkApproval)
     }
     if (pendingIndex >= 0)
       pendingNotifications[pendingIndex] = {
@@ -557,8 +1109,11 @@ Item {
     notification.tracked = true
     var snapshot = snapshotOf(notification)
     var previousKey = liveKeys[snapshot.originalId]
-    if (previousKey)
-      delete retainedHistory[previousKey]
+    if (previousKey) {
+      dropRetained(previousKey)
+      // The reused id is another notification now: a prompt for the old one closes.
+      Qt.callLater(checkApproval)
+    }
     liveRefs[snapshot.originalId] = notification
     liveKeys[snapshot.originalId] = NotificationLogic.imageStem(snapshot)
     // True while the first popup insert below waits for the end of this event
@@ -590,6 +1145,7 @@ Item {
       delete service.liveRefs[snapshot.originalId]
       delete service.liveKeys[snapshot.originalId]
       var closedKey = NotificationLogic.imageStem(snapshot)
+      service.senderWithdrew(closedKey)
       // The center's buttons for this notification are gone with its sender.
       if (service.retainedHistory[closedKey])
         service.centerActionsChanged()
@@ -686,9 +1242,10 @@ Item {
   // The id may have been reused and the object torn down meanwhile.
   function releaseSilenced(notification, originalId) {
     if (liveRefs[originalId] === notification) {
-      delete retainedHistory[liveKeys[originalId]]
+      dropRetained(liveKeys[originalId])
       delete liveKeys[originalId]
       delete liveRefs[originalId]
+      Qt.callLater(checkApproval)
     }
     try {
       notification.tracked = false
@@ -793,6 +1350,7 @@ Item {
     if (retainedHistory[key] && NotificationLogic.popupRowChanged(retainedHistory[key], updated)) {
       retainedHistory[key] = updated
       writeHistoryFile(updated)
+      checkApproval()
     }
   }
 
@@ -840,6 +1398,15 @@ Item {
     while (keys.length > historyLimit)
       releaseHistoryAction(keys.shift())
     return !!retainedHistory[key]
+  }
+
+  // Forget the center's copy of a live notification's actions; the center
+  // is told and an open prompt for it closes (centerActionsChanged).
+  function dropRetained(key) {
+    if (!retainedHistory[key])
+      return
+    delete retainedHistory[key]
+    centerActionsChanged()
   }
 
   function releaseHistoryAction(key) {
@@ -1092,6 +1659,11 @@ Item {
     return false
   }
 
+  // What the older IPC names (invokeDefault, invokeCenterAction) answer.
+  function olderCenterResult(result) {
+    return result === "checking" || result === "approval" ? "invoked" : result
+  }
+
   function invokeCenterDefault(key) {
     if (!/^[0-9]+-[0-9]+$/.test(key))
       return "invalid"
@@ -1108,19 +1680,12 @@ Item {
         continue
       // Only the current native identity may delegate its command. Restored
       // and archived command vectors never cross the center's click boundary.
+      // The command goes through the approval gate: "approval" when the user
+      // must answer the prompt first.
       var ref = liveKeys[row.originalId] === key ? liveRefs[row.originalId] : null
-      var argv = ref && ref.tracked ? NotificationLogic.parseExecArgv(row.execArgv) : null
-      if (argv) {
-        row.key = key
-        var busy = Object.assign({}, busyKeys)
-        busy[key] = true
-        busyKeys = busy
-        commitHandled(row, [key], function () {
-          Util.execArgv(argv)
-        })
-        return "invoked"
-      }
       row.key = key
+      if (ref && ref.tracked && commandRequest("center", row, [key], "default", 0))
+        return runCommand(commandRequest("center", row, [key], "default", 0), "")
       if (siteRowFocus(row, key))
         return "invoked"
       if (!invokeLiveAction(row, "default"))
@@ -1137,16 +1702,9 @@ Item {
       return "unavailable"
     retained.key = key
     // A retained click command came from this live notification, not a file.
-    var retainedArgv = NotificationLogic.parseExecArgv(retained.execArgv)
-    if (retainedArgv) {
-      var busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      commitHandled(retained, [key], function () {
-        Util.execArgv(retainedArgv)
-      })
-      return "invoked"
-    }
+    var retainedRequest = commandRequest("center", retained, [key], "default", 0)
+    if (retainedRequest)
+      return runCommand(retainedRequest, "")
     if (siteRowFocus(retained, key))
       return "invoked"
     if (invokeLiveAction(retained, "default")) {
@@ -1234,8 +1792,8 @@ Item {
     return out
   }
 
-  // A center button: its index in `centerActions`. Runs like the card's button,
-  // with handling persisted before a command launches.
+  // A center button: its index in `centerActions`. Runs like the card's button:
+  // a command through the approval gate ("approval" opens the prompt).
   function invokeCenterAction(key, index) {
     if (!/^[0-9]+-[0-9]+$/.test(key) || !/^[0-9]{1,2}$/.test(index))
       return "invalid"
@@ -1246,19 +1804,8 @@ Item {
     if (!deed)
       return "unavailable"
     row.key = key
-    if (deed.kind === "exec") {
-      var actions = NotificationLogic.parseExecActions(row.execActions)
-      var argv = actions && actions[Number(deed.value)] ? actions[Number(deed.value)].argv : null
-      if (!argv)
-        return "unavailable"
-      var busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      commitHandled(row, [key], function () {
-        Util.execArgv(argv)
-      })
-      return "invoked"
-    }
+    if (deed.kind === "exec")
+      return runCommand(commandRequest("center", row, [key], "exec", Number(deed.value)), "")
     if (!invokeLiveAction(row, deed.value))
       return "unavailable"
     var busyAction = Object.assign({}, busyKeys)
@@ -1280,6 +1827,8 @@ Item {
   // The center re-reads `centerActions` when told; one poke per batch.
   property bool centerActionsPoke: false
   function centerActionsChanged() {
+    // A released retained notification takes its open prompt with it.
+    Qt.callLater(checkApproval)
     if (!centerEnabled || centerActionsPoke)
       return
     centerActionsPoke = true
@@ -1297,7 +1846,8 @@ Item {
 
   // Run the popup's click action, then dismiss. Omarchy's own toasts carry the
   // action as an argv vector in the `execArgv` role (see execArgvFromHints),
-  // which the persistence files preserve, so restored toasts stay clickable.
+  // which the persistence files preserve, so restored toasts stay clickable;
+  // it runs through the approval gate (runCommand).
   // Third-party clients register a libnotify action under the canonical
   // identifier "default" instead; that one only works while the sender is live.
   function activateGroup(group, identifier) {
@@ -1307,6 +1857,11 @@ Item {
       dismissGroup(group, false)
       return
     }
+    var request = identifier === "default" ? commandRequest("popup", group, group.keys, "default", 0) : null
+    if (request) {
+      runCommand(request, "")
+      return
+    }
     var row = Object.assign({}, group)
     var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
@@ -1314,14 +1869,6 @@ Item {
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
-    var argv = identifier === "default" ? NotificationLogic.parseExecArgv(row.execArgv) : null
-    if (argv) {
-      // Shell commands can restart Quickshell. Persist handling before launching them.
-      commitHandled(row, keys, function () {
-        Util.execArgv(argv)
-      })
-      return
-    }
     if (identifier === "default" && focusSiteWindow(row, function () {
       service.commitHandled(row, keys)
     }, function () {
@@ -1665,6 +2212,7 @@ Item {
     job.id = ++nextJobId
     runningJob = job
     runningImageWrite = job.op === "write" && !!job.replaceKey && !job.historyWrite
+    helperJobDeadline.restart()
     helperProc.write('{"id":' + job.id + ',"op":' + JSON.stringify(job.op) + ',"data":' + job.payload + '}\n')
   }
 
@@ -1680,6 +2228,7 @@ Item {
     if (!job || reply.id !== job.id)
       return
     runningJob = null
+    helperJobDeadline.stop()
     var ok = reply.ok === true
     var out = String(reply.out || "")
     if (!ok) {
@@ -1703,6 +2252,26 @@ Item {
       }
     }
     runNextPopupFileJob()
+  }
+
+  // The longest the job in flight may take. The helper bounds its own work
+  // (Hyprland 3 s, an image 7 s, the approvals lock 2 s); a job past this
+  // hangs, and everything queued behind it (a save, a "handled" record)
+  // would wait for ever.
+  property int helperJobDeadlineMs: 30000
+  Timer {
+    id: helperJobDeadline
+    interval: service.helperJobDeadlineMs
+    onTriggered: service.helperJobLate()
+  }
+  // The job in flight passed its deadline: stop the helper. Its exit fails
+  // that job once (helperProc.onExited: a save shows as not saved, and
+  // Always allow then runs nothing), and the restart runs what waits.
+  function helperJobLate() {
+    if (!runningJob || !helperProc.running)
+      return
+    reportPersistenceError("Notification helper did not answer; restarting it")
+    helperProc.running = false
   }
 
   // Restarts back off while the helper keeps dying: 1 s, doubling to 60 s,
@@ -1743,6 +2312,7 @@ Item {
     onExited: function (exitCode, exitStatus) {
       // Before any callback below can queue work (and start the restart timer).
       helperRestart.interval = service.nextHelperRestartDelay(Date.now())
+      helperJobDeadline.stop()
       var job = service.runningJob
       service.runningJob = null
       service.runningImageWrite = false
@@ -2196,6 +2766,7 @@ Item {
       if (!ok)
         service.reportPersistenceError("Could not prepare the notification state directory")
       service.migrationState = ok ? "complete" : "failed"
+      service.loadApprovals()
       service.sweepOrphanImages()
       service.enqueueHelperJob("read", {}, function (readOk, out) {
         if (readOk)
@@ -2515,10 +3086,19 @@ Item {
 
   // Cards that must keep their slot: under the pointer, acting or keyboard-selected.
   function pinnedGroup(group, hovered) {
-    if (busyKeys[group.key] || (keyboardMode && keyboardKey === group.key))
+    if (busyKeys[group.key] || (keyboardMode && keyboardKey === group.key) || approvalHolds(group))
       return true
     return group.keys.some(function (key) {
       return !!hovered[key]
+    })
+  }
+
+  // The card whose command prompt is open keeps its slot and does not expire.
+  // Also while the helper checks a click on it: an expired or rotated card
+  // would otherwise leave the answer with nothing to run or ask for.
+  function approvalHolds(group) {
+    return [approvalRequest, approvalCheck ? approvalCheck.request : null].some(function (request) {
+      return !!request && (group.keys.indexOf(request.key) >= 0 || request.keys.indexOf(group.key) >= 0)
     })
   }
 
@@ -2693,6 +3273,7 @@ Item {
     displayGroups = plan.visible
     if (preferences.useBrowserFavicons)
       browserIcons.warm(plan.visible)
+    checkApproval()
   }
 
   function remainingFor(group) {
@@ -2864,7 +3445,7 @@ Item {
       var hovered = hoverKeys.some(function (k) {
         return k.endsWith("|" + group.key) && service.hoveredKeys[k]
       })
-      if (hovered || busyKeys[group.key])
+      if (hovered || busyKeys[group.key] || approvalHolds(group))
         continue
       if (durationFor(group.urgency, group.expireTimeout) <= 0)
         continue
@@ -2898,7 +3479,7 @@ Item {
   onDisplayGroupsChanged: {
     if (!displayGroups.length)
       expanded = false
-    if (keyboardMode && !groupFor(keyboardKey)) {
+    if (keyboardMode && !approvalRequest && !groupFor(keyboardKey)) {
       if (displayGroups.length)
         keyboardKey = displayGroups[0].key
       else
@@ -2954,6 +3535,8 @@ Item {
   }
 
   function actOnNewest() {
+    if (approvalRequest)
+      return startKeyboard("")
     var group = newestGroup()
     if (!group)
       return false
@@ -2986,9 +3569,17 @@ Item {
         return targetMonitors[i]
     return ""
   }
-  readonly property string keyboardScreen: keyboardMode ? screenShowing(groupFor(keyboardKey)) : ""
+  // With a command prompt open, the keyboard is on the prompt.
+  readonly property string keyboardScreen: keyboardMode ? (approvalRequest ? approvalScreen : screenShowing(groupFor(keyboardKey))) : ""
 
   function startKeyboard(key) {
+    if (approvalRequest) {
+      // On Cancel: a key can only approve after the user moved to Run once.
+      keyboardMode = true
+      approvalChoice = 2
+      keyboardIdle.restart()
+      return true
+    }
     var shown = displayGroups.filter(function (group) {
       return service.screenShowing(group) !== ""
     })
@@ -3018,11 +3609,14 @@ Item {
     }
   }
 
-  // True when the key was ours.
-  function keyboardPressed(key, text) {
+  // True when the key was ours. A key the system repeats (`autoRepeat`) never
+  // answers a prompt.
+  function keyboardPressed(key, text, autoRepeat) {
     if (!keyboardMode)
       return false
     keyboardIdle.restart()
+    if (approvalRequest)
+      return approvalKeyPressed(key, !!autoRepeat)
     var group = groupFor(keyboardKey)
     if (key === Qt.Key_Escape)
       stopKeyboard()
@@ -3042,6 +3636,35 @@ Item {
         stopKeyboard()
         runDeed(group, Number(text) - 1)
       }
+    } else
+      return false
+    return true
+  }
+
+  signal approvalScrollRequested(int step)
+  // Keys on the prompt: Tab, Left and Right move between its controls (the
+  // ones it shows), Up/Down/j/k scroll the command, Enter or Space press the
+  // selected control, Escape declines.
+  function approvalKeyPressed(key, autoRepeat) {
+    var request = approvalRequest
+    var shown = [2]
+    if (approvalDisplay.fits)
+      shown = approvalAlwaysUnavailable ? [0, 2] : [0, 1, 2]
+    var at = Math.max(0, shown.indexOf(approvalChoice))
+    if (key === Qt.Key_Escape) {
+      stopKeyboard()
+      closeApproval()
+    } else if (key === Qt.Key_Tab || key === Qt.Key_Right)
+      approvalChoice = shown[(at + 1) % shown.length]
+    else if (key === Qt.Key_Backtab || key === Qt.Key_Left)
+      approvalChoice = shown[(at + shown.length - 1) % shown.length]
+    else if (key === Qt.Key_Down || key === Qt.Key_J)
+      approvalScrollRequested(1)
+    else if (key === Qt.Key_Up || key === Qt.Key_K)
+      approvalScrollRequested(-1)
+    else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
+      if (!autoRepeat)
+        answerApproval(request.id, ["once", "always", "decline"][approvalChoice])
     } else
       return false
     return true
@@ -3151,7 +3774,11 @@ Item {
         popups: service.popupStateDir.replace(/\/$/, ""),
         history: service.historyDir.replace(/\/$/, ""),
         handled: service.handledPath,
-        state: service.settingsPath
+        state: service.settingsPath,
+        // Every click and button call runs a notification's command only
+        // after the user approved it here; "approval" means the prompt is
+        // open. README "Notification Center contract".
+        commandApproval: true
       })
     }
     function preferences(): string {
@@ -3166,15 +3793,42 @@ Item {
     function setPreference(key: string, valueJson: string): string {
       return service.savePreference(key, valueJson)
     }
-    function invokeDefault(key: string): string {
+    // The center's click and buttons. Only a Foamy with the approval prompt
+    // has the *WithApproval names, so a center that calls only them can never
+    // reach an older Foamy that would run a command without asking, even when
+    // its storeInfo answer is out of date. The old names stay, with the same
+    // approval, for an older center.
+    function invokeDefaultWithApproval(key: string): string {
       return service.invokeCenterDefault(key)
+    }
+    function invokeCenterActionWithApproval(key: string, index: string): string {
+      return service.invokeCenterAction(key, index)
+    }
+    // The older names, for centers without the approval prompt: they take
+    // any answer but "invoked" and "busy" as a failure, then open the
+    // picture or focus the app and remove the row. A click Foamy took
+    // ("checking", "approval": it runs the command or asks) is "invoked".
+    function invokeDefault(key: string): string {
+      return service.olderCenterResult(service.invokeCenterDefault(key))
     }
     // Labels of the buttons the center may press, by key (JSON); see README.
     function centerActions(): string {
       return JSON.stringify(service.centerActionList())
     }
     function invokeCenterAction(key: string, index: string): string {
-      return service.invokeCenterAction(key, index)
+      return service.olderCenterResult(service.invokeCenterAction(key, index))
+    }
+    // The always-allowed commands (read only; JSON, see README), as last
+    // read; the file is read again, and the center told when it changed.
+    function approvedCommands(): string {
+      var list = JSON.stringify(service.approvalList())
+      service.loadApprovals()
+      return list
+    }
+    // Removes one always-allowed command, given as {"argv": [...]}. Nothing
+    // over IPC can add one: only the prompt's Always allow does.
+    function removeApprovedCommand(entryJson: string): string {
+      return service.removeApproval(entryJson)
     }
     function releaseHistory(keysCsv: string): string {
       var keys = keysCsv.split(",")
@@ -3237,6 +3891,15 @@ Item {
         expanded: service.expanded,
         storeReady: service.storeReady,
         cardsBusy: Object.keys(service.busyKeys).length,
+        approval: service.approvalRequest ? {
+          key: service.approvalRequest.key,
+          armed: service.approvalArmed,
+          screen: service.approvalScreen
+        } : null,
+        approvedCommands: service.approvedCommands.length,
+        approvedPresets: service.approvedPresets.length,
+        checking: service.approvalCheck !== null,
+        approvalsState: service.approvalsState,
         siteFocusProcesses: service.siteFocusProcesses
       })
     }
@@ -3312,7 +3975,10 @@ Item {
       readonly property string screenName: screen ? screen.name : ""
       readonly property bool selected: screenName !== "" && service.targetMonitors.indexOf(screenName) >= 0
       // Keep the surface mapped until the final card finishes fading out.
-      visible: selected && (popupColumn.groups.length > 0 || popupColumn.implicitHeight > 0)
+      // The command approval prompt (runCommand) shows above the stack on the
+      // output that shows its card.
+      readonly property bool showsApproval: !!service.approvalRequest && screenName !== "" && screenName === service.approvalScreen
+      visible: selected && (popupColumn.groups.length > 0 || popupColumn.implicitHeight > 0 || showsApproval)
       WlrLayershell.namespace: "omarchy-notifications"
       WlrLayershell.layer: WlrLayer.Overlay
       // The output that actually shows the selected card owns the keyboard.
@@ -3328,6 +3994,9 @@ Item {
       }
       mask: Region {
         item: popupColumn
+        Region {
+          item: approvalPrompt
+        }
       }
       readonly property var placement: NotificationLogic.popupPlacement(service.barPosition, service.barClearanceFor(popupWindow.screenName), Style.gapsOut)
       // Cards that do not fit the screen height wait in the overflow queue, like
@@ -3347,14 +4016,77 @@ Item {
       Item {
         focus: popupWindow.takesKeyboard
         Keys.onPressed: function (event) {
-          event.accepted = service.keyboardPressed(event.key, event.text)
+          event.accepted = service.keyboardPressed(event.key, event.text, event.isAutoRepeat)
+        }
+      }
+      // The prompt is made when one opens on this output and stays while
+      // prompts follow each other here; a new command resets what it showed
+      // (CommandApproval.onCommandChanged: scroll position and "seen").
+      Loader {
+        id: approvalPrompt
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0)
+        anchors.rightMargin: popupWindow.placement.margins.right + Style.space(8)
+        width: popupColumn.width
+        active: popupWindow.showsApproval
+        sourceComponent: CommandApproval {
+          id: approvalCard
+          objectName: "commandApproval"
+          command: service.approvalDisplay.text
+          fits: service.approvalDisplay.fits
+          alwaysUnavailable: service.approvalAlwaysUnavailable
+          saveFailed: service.approvalSaveFailed
+          armed: service.approvalArmed
+          working: service.approvalSaving
+          choice: service.keyboardMode ? service.approvalChoice : -1
+          // The keyboard answers without the pointer's dead zone.
+          pointerClear: service.approvalPointerClear || service.keyboardMode
+          // The whole prompt stays on this output: the command box gives way.
+          maximumHeight: popupWindow.height - approvalPrompt.y - Style.space(8)
+          onSeenChanged: service.approvalSeen = seen
+          onHeightChanged: service.approvalPromptHeight = height
+          Component.onCompleted: {
+            service.approvalPromptHeight = height
+            service.approvalSeen = seen
+          }
+          onAnswered: function (choice) {
+            if (service.approvalRequest)
+              service.answerApproval(service.approvalRequest.id, choice, true)
+          }
+          Connections {
+            target: service
+            function onApprovalScrollRequested(step) {
+              approvalCard.scroll(step)
+            }
+          }
+        }
+      }
+      // Sees every pointer press, release and move in this window and takes
+      // none of them (notePointer). A PointHandler only watches; a TapHandler
+      // here would take the click from the card under it.
+      Item {
+        anchors.fill: parent
+        z: 1000
+        PointHandler {
+          acceptedButtons: Qt.AllButtons
+          onActiveChanged: service.notePointer(popupWindow.screenName, point.position.x, point.position.y, active ? "press" : "release")
+          // A drag: where the pointer is while a button is held.
+          onPointChanged: if (active)
+            service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
+        }
+        HoverHandler {
+          onPointChanged: if (hovered)
+            service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
+          onHoveredChanged: if (!hovered)
+            service.pointerLeft(popupWindow.screenName)
         }
       }
       NotificationStack {
         id: popupColumn
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName !== "" && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0)
+        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName !== "" && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0) + (popupWindow.showsApproval ? service.approvalPromptHeight + Style.space(8) : 0)
         anchors.rightMargin: popupWindow.placement.margins.right + Style.space(8)
         width: Math.max(1, Math.min(Style.space(service.preferences.width), popupWindow.width - anchors.rightMargin - Style.space(8)))
         spacing: Style.space(8)

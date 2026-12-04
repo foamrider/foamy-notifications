@@ -14,5 +14,5 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # O_NONBLOCK/O_NOFOLLOW open flags and the file lease (SIGIO, F_SETLEASE).
 libc = "0.2.153"
 # Already in the tree through foamy-helper: safe xattr, renameat2 and
-# access(2) calls.
-rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+# access(2) calls, and geteuid (the owner check of approved-commands.json).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }

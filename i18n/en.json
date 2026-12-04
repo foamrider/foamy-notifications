@@ -25,5 +25,18 @@
   "Could not open the link. Try again.": "Could not open the link. Try again.",
   "Could not copy the code. Check wl-copy and try again.": "Could not copy the code. Check wl-copy and try again.",
   "This plugin's helper isn't available for this CPU.": "This plugin's helper isn't available for this CPU.",
-  "+%1 waiting": "+%1 waiting"
+  "+%1 waiting": "+%1 waiting",
+  "Run this command?": "Run this command?",
+  "A notification asks to run this command on your computer. Run it only if you expected it.": "A notification asks to run this command on your computer. Run it only if you expected it.",
+  "Always allow: any notification may then run this exact command when you click it, without asking.": "Always allow: any notification may then run this exact command when you click it, without asking.",
+  "Run once": "Run once",
+  "Always allow": "Always allow",
+  "Cancel": "Cancel",
+  "This command is too long to show in full, so it cannot be run from a notification.": "This command is too long to show in full, so it cannot be run from a notification.",
+  "Could not save the approval. Try again or choose Run once.": "Could not save the approval. Try again or choose Run once.",
+  "Always allow is not available: the list of always-allowed commands could not be read.": "Always allow is not available: the list of always-allowed commands could not be read.",
+  "Always allow is not available: the list of always-allowed commands is full. Remove one in the Notification Center settings.": "Always allow is not available: the list of always-allowed commands is full. Remove one in the Notification Center settings.",
+  "Scroll to the end of the command to run it.": "Scroll to the end of the command to run it.",
+  "Move the pointer, or tap another spot, to use these buttons.": "Move the pointer, or tap another spot, to use these buttons.",
+  "Command approval": "Command approval"
 }

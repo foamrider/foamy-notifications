@@ -10,9 +10,9 @@ from testhost import hostenv
 source = Path(__file__).resolve().parents[1]
 
 
-def run_cards(test_file, theme, count):
-    """Run the QtTest file tests/<test_file> in the theme file `theme`; `count`
-    is how many pass."""
+def run_cards(test_file, theme, count, height=400):
+    """Run the QtTest file tests/<test_file> in the theme file `theme`, in a
+    window `height` pixels high; `count` is how many pass."""
     base = Path(tempfile.mkdtemp(prefix="foamy-notifications-ui-"))
     app = base / "app"
     app.mkdir()
@@ -54,10 +54,12 @@ def run_cards(test_file, theme, count):
     (app / "preview.svg").write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#5f9ea0"/><rect x="40" y="40" width="560" height="280" fill="#334455"/></svg>'
     )
-    (app / "shell.qml").write_text("""import QtQuick
+    (app / "shell.qml").write_text(
+        """import QtQuick
 import Quickshell
-ShellRoot { FloatingWindow { visible: true; implicitWidth: 500; implicitHeight: 400; CardTests {} } }
-""")
+ShellRoot { FloatingWindow { visible: true; implicitWidth: 500; implicitHeight: HEIGHT; CardTests {} } }
+""".replace("HEIGHT", str(height))
+    )
     home = base / "home"
     home.mkdir()
     theme_dir = home / ".local/state/omarchy/current/theme"
@@ -100,5 +102,7 @@ ShellRoot { FloatingWindow { visible: true; implicitWidth: 500; implicitHeight: 
 # does not read: the kit's dark theme with a dim red (2.70:1 on its
 # background), and the kit's light preview theme, whose green reads 2.55:1
 # on a hovered footer button.
-run_cards("tst_card.qml", testhost.KIT / "tests/fixtures/themes/dim-red.toml", 29)
+run_cards("tst_card.qml", testhost.KIT / "tests/fixtures/themes/dim-red.toml", 30)
 run_cards("tst_card_light.qml", testhost.KIT / "preview/themes/light.toml", 2)
+# The approval prompt with a full command box is taller than a card.
+run_cards("tst_approval.qml", testhost.KIT / "preview/themes/light.toml", 12, 760)
