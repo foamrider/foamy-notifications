@@ -294,13 +294,12 @@ Rectangle {
             radius: FoamyStyle.radius
             color: closeButton.hovered ? Util.alpha(root.ink, 0.09) : "transparent"
           }
-          contentItem: Text {
+          contentItem: OpticalGlyph {
             text: "×"
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
             color: Util.alpha(root.ink, 0.7)
-            font.family: root.fontFamily
-            font.pixelSize: FoamyStyle.font.title
+            fontFamily: root.fontFamily
+            fontSize: FoamyStyle.font.title
+            paintedSize: Style.space(8)
           }
           onClicked: root.closeRequested()
         }
