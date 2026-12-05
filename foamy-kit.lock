@@ -1,8 +1,8 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.18.0
-source c1360deb79f176d2793a328ccd3d1b17a79aebb5
+version 0.18.1
+source fe14bffaf89d8850148e08c98bc686be34547ce0
 components FoamyI18n,FoamyIpc,FoamyMotion,FoamyNative,FoamyPalette,FoamyPeerIpc,FoamyStyle
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml

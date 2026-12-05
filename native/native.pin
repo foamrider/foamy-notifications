@@ -5,7 +5,7 @@
 crate native
 binary foamy-notifications-helper
 toolchain 1.99.1
-kit 0.18.0
+kit 0.18.1
 source 254a95ad961cee7e5acb622400ce1b1c89f821e9090e800dcf31aa275ccd2d76
 b2363e5b9dc82c65f4ee337534243c26ae456ab90283068eb2b9cd1fec8c3eed  bin/aarch64/foamy-notifications-helper
 2ec16f6b2ab186d5f55b93a4fc91ef0b89fba3916947ce8b5f297f28a9f2c14e  bin/x86_64/foamy-notifications-helper
