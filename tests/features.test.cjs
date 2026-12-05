@@ -80,10 +80,10 @@ test('snoozes expire and are bounded; source names come from leading browser ide
 test('source snooze archives matching cards and preserves unrelated cards and DND bypass',()=>{
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
  const rows=[{app:'Chat',timestamp:1,originalId:1},{app:'Mail',timestamp:2,originalId:2}],hidden=[]
- const state=vm.createContext({Features:features,NotificationLogic:require('../NotificationLogic.js'),NotificationUrgency:{Critical:2},preferences:{dndSilenceCritical:false},doNotDisturb:false,snoozes:{},busyKeys:{},popupModel:{get:i=>rows[i],count:2},dismissPopup:i=>hidden.push(i),settingsWriter:{stage(){}},pluginDir:"/plugin",settingsRevision:"loaded",Date})
+ const state=vm.createContext({Features:features,NotificationLogic:require('../NotificationLogic.js'),NotificationUrgency:{Critical:2},preferences:{dndSilenceCritical:false},doNotDisturb:false,snoozes:{},busyKeys:{},popupModel:{get:i=>rows[i],count:2},dismissPopup:i=>hidden.push(i),settingsWriter:{stage(){}},pluginDir:"/plugin",settingsState:{phase:"writable",revision:"loaded"},Date})
  state.settingsLoading=false
  state.service=state
- for(const name of ['isQuiet','shouldArchiveSilenced','snoozeSource','shouldBypassDnd','resumeSnoozes']) {
+ for(const name of ['isQuiet','shouldArchiveSilenced','snoozeSource','shouldBypassDnd','resumeSnoozes','stageSettings']) {
   const start=source.indexOf('  function '+name+'(');vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),state)
  }
  assert.equal(state.snoozeSource('app:Chat',30),'ok');assert.deepEqual(hidden,[0])

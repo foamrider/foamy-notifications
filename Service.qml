@@ -86,20 +86,30 @@ Item {
     id: persisted
     reloadableId: "omarchy-notifications"
     property bool doNotDisturb: false
-    onDoNotDisturbChanged: {
-      // Suppress the write that load-time hydration would otherwise trigger.
-      if (service.settingsLoading)
-        return
-      service.settingsWriter.stage(service.pluginDir, service.settingsRevision, {
-        dnd: doNotDisturb
-      })
-    }
+    // Load-time hydration happens while loading, so it stages nothing.
+    onDoNotDisturbChanged: service.stageSettings({
+      dnd: doNotDisturb
+    })
   }
 
-  // A delayed first read must never replace an acknowledged user edit.
-  // A failed read ends loading too: session-only changes then remain available.
-  property bool settingsLoading: true
+  // The one owner of the DND and snooze persistence policy:
+  //   {phase: "loading", step}  edits are refused, so a delayed first read never
+  //       replaces an acknowledged edit. step "migrate" waits for the startup
+  //       migration, "drain" for a save an earlier Loader left in the shared
+  //       writer, "read" for settings-read.
+  //   {phase: "writable", revision}  edits are saved against the disk revision
+  //       the last read or acknowledged save returned.
+  //   {phase: "sessionOnly", reason}  "read" or "save" failed: edits stay in
+  //       this session, the center shows a warning, and only a reload retries.
+  // The writer's pending and sending batches stay its own.
+  property string settingsLoadStep: "migrate"
+  readonly property bool settingsLoading: settingsLoadStep !== ""
+  readonly property var settingsState: settingsLoading ? ({
+      phase: "loading",
+      step: settingsLoadStep
+    }) : settingsWriter.confirmedState
   readonly property string settingsLoadingError: "error: Notification settings are loading. Try again."
+  readonly property string settingsPersistenceError: settingsWriter.confirmedState && settingsWriter.confirmedState.phase === "sessionOnly" ? "Notification settings could not be saved. Check the settings file and reload the service." : ""
 
   readonly property alias doNotDisturb: persisted.doNotDisturb
 
@@ -231,7 +241,7 @@ Item {
     quietNow = Date.now()
     var changes = {}
     changes[source] = next[source]
-    service.settingsWriter.stage(pluginDir, settingsRevision, {
+    stageSettings({
       snoozes: changes
     })
     // Hide current matching cards without discarding their history or callbacks.
@@ -253,7 +263,7 @@ Item {
       removed[key] = null
     })
     snoozes = next
-    service.settingsWriter.stage(pluginDir, settingsRevision, {
+    stageSettings({
       snoozes: removed
     })
     return "ok"
@@ -2735,40 +2745,70 @@ Item {
   // ---------------------------------------------------- settings persistence
 
   readonly property SettingsWriter settingsWriter: SettingsStore.sharedWriter(Qt.resolvedUrl("SettingsWriter.qml"), Quickshell)
-  property string settingsRevision: ""
-  property bool settingsReadPending: false
+
+  function setSettingsState(next) {
+    if (next.phase === "loading") {
+      settingsLoadStep = next.step
+      return
+    }
+    var changed = settingsLoading || settingsState.phase !== next.phase
+    settingsWriter.confirmedState = next
+    settingsLoadStep = ""
+    if (changed)
+      pokeCenter("preferences")
+  }
+
+  function stageSettings(patch) {
+    if (settingsState.phase === "writable")
+      settingsWriter.stage(pluginDir, settingsState.revision, patch)
+  }
 
   Connections {
     target: service.settingsWriter
-    function onFinished(previous: string, revision: string) {
-      if (service.settingsRevision !== previous)
-        return
-      service.settingsRevision = revision
-      if (!revision)
-        service.reportPersistenceError("Could not save notification settings. Restore the file and reload the service.")
-    }
-    function onFailedChanged() {
+    function onSaveFailed() {
       service.pokeCenter("preferences")
+      service.reportPersistenceError("Could not save notification settings. Restore the file and reload the service.")
     }
     function onIdle() {
-      service.readSettings()
+      if (service.settingsState.phase === "loading" && service.settingsState.step === "drain")
+        service.readSettings()
     }
   }
 
+  // Read only once the shared writer holds no batch, so the revision read is
+  // the one an earlier Loader's last save left on disk.
+  function settingsMigrated() {
+    if (settingsWriter.busy)
+      setSettingsState({
+        phase: "loading",
+        step: "drain"
+      })
+    else
+      readSettings()
+  }
+
   function readSettings() {
-    if (!settingsReadPending || service.settingsWriter.busy)
-      return
-    settingsReadPending = false
+    setSettingsState({
+      phase: "loading",
+      step: "read"
+    })
     enqueueHelperJob("settings-read", {}, function (ok, out) {
       var state = ok ? NotificationLogic.parseSettings(out) : null
-      service.settingsWriter.failed = !state
-      if (state) {
-        persisted.doNotDisturb = state.dnd
-        service.snoozes = Features.quietState(state.snoozes, Date.now())
-        service.settingsRevision = state.revision
-      } else
+      if (!state) {
+        service.setSettingsState({
+          phase: "sessionOnly",
+          reason: "read"
+        })
         service.reportPersistenceError("Could not read notification settings")
-      service.settingsLoading = false
+        return
+      }
+      // Hydrate while still loading, so these assignments stage nothing.
+      persisted.doNotDisturb = state.dnd
+      service.snoozes = Features.quietState(state.snoozes, Date.now())
+      service.setSettingsState({
+        phase: "writable",
+        revision: state.revision
+      })
     })
   }
 
@@ -2781,8 +2821,7 @@ Item {
     enqueueHelperJob("migrate", {}, function (ok) {
       if (!ok)
         service.reportPersistenceError("Could not prepare the notification state directory")
-      service.settingsReadPending = true
-      service.readSettings()
+      service.settingsMigrated()
       service.loadApprovals()
       service.sweepOrphanImages()
       service.enqueueHelperJob("read", {}, function (readOk, out) {
@@ -3795,7 +3834,7 @@ Item {
         error: service.configError,
         saving: service.preferenceSaving,
         saveError: service.preferenceError,
-        settingsPersistenceError: service.settingsWriter.failed ? "Notification settings could not be saved. Check the settings file and reload the service." : ""
+        settingsPersistenceError: service.settingsPersistenceError
       })
     }
     // Foamy writes its own shell.json entry; the center only asks.
