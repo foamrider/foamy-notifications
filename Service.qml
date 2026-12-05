@@ -19,6 +19,7 @@ import "NotificationLogic.js" as NotificationLogic
 import "Features.js" as Features
 import "Security.js" as Security
 import "Preferences.js" as Preferences
+import "SettingsStore.js" as SettingsStore
 import "BrowserIdentity.js" as BrowserIdentity
 import "kit/FoamyNative.js" as FoamyNative
 
@@ -46,7 +47,6 @@ Item {
   readonly property string imagesDir: stateDir + "images/"
   // Keys handled here (clicked/acted on), newest last; the center reads it.
   readonly property string handledPath: stateDir + "handled"
-  property string migrationState: "pending"
   property bool storeReady: false
   // Toasts are fixed to the top-right corner. They only clear the omarchy bar
   // when the bar occupies the top or right edge, so left/bottom bars do not
@@ -88,20 +88,26 @@ Item {
     property bool doNotDisturb: false
     onDoNotDisturbChanged: {
       // Suppress the write that load-time hydration would otherwise trigger.
-      if (service._hydrating)
+      if (service.settingsLoading)
         return
-      service.scheduleSettingsSave()
+      service.settingsWriter.stage(service.pluginDir, service.settingsRevision, {
+        dnd: doNotDisturb
+      })
     }
   }
 
-  // Guards onDoNotDisturbChanged while we're hydrating from disk so the
-  // hydration assignment doesn't immediately schedule a write-back.
-  property bool _hydrating: false
+  // A delayed first read must never replace an acknowledged user edit.
+  // A failed read ends loading too: session-only changes then remain available.
+  property bool settingsLoading: true
+  readonly property string settingsLoadingError: "error: Notification settings are loading. Try again."
 
   readonly property alias doNotDisturb: persisted.doNotDisturb
 
   function setDoNotDisturb(value) {
+    if (settingsLoading)
+      return settingsLoadingError
     persisted.doNotDisturb = !!value
+    return doNotDisturb ? "on" : "off"
   }
 
   // popupModel feeds the on-screen toast stack. History text stays on disk;
@@ -212,6 +218,8 @@ Item {
   }
 
   function snoozeSource(source, minutes) {
+    if (settingsLoading)
+      return settingsLoadingError
     var duration = Number(minutes)
     if ([15, 30, 60, 240].indexOf(duration) < 0 || (source !== "*" && !/^(app|web):.{1,256}$/.test(source)))
       return "invalid"
@@ -221,7 +229,11 @@ Item {
     next[source] = Date.now() + duration * 60000
     snoozes = next
     quietNow = Date.now()
-    scheduleSettingsSave()
+    var changes = {}
+    changes[source] = next[source]
+    service.settingsWriter.stage(pluginDir, settingsRevision, {
+      snoozes: changes
+    })
     // Hide current matching cards without discarding their history or callbacks.
     for (var i = popupModel.count - 1; i >= 0; i--)
       if ((source === "*" || Features.source(popupModel.get(i)) === source) && !busyKeys[NotificationLogic.imageStem(popupModel.get(i))])
@@ -229,9 +241,21 @@ Item {
     return "ok"
   }
 
-  function resumeSnoozes() {
-    snoozes = ({})
-    scheduleSettingsSave()
+  function resumeSnoozes(source) {
+    if (settingsLoading)
+      return settingsLoadingError
+    if (source && !Object.prototype.hasOwnProperty.call(snoozes, source))
+      return "ok"
+    var next = Object.assign({}, snoozes), removed = {}
+    var keys = source ? [source] : Object.keys(next)
+    keys.forEach(function (key) {
+      delete next[key]
+      removed[key] = null
+    })
+    snoozes = next
+    service.settingsWriter.stage(pluginDir, settingsRevision, {
+      snoozes: removed
+    })
     return "ok"
   }
 
@@ -242,10 +266,9 @@ Item {
     onTriggered: {
       service.quietNow = Date.now()
       var next = Features.quietState(service.snoozes, service.quietNow)
-      if (JSON.stringify(next) !== JSON.stringify(service.snoozes)) {
+      // Deadlines are absolute. Expiry needs no disk write, including after a restart.
+      if (JSON.stringify(next) !== JSON.stringify(service.snoozes))
         service.snoozes = next
-        service.scheduleSettingsSave()
-      }
     }
   }
 
@@ -265,7 +288,7 @@ Item {
   property bool sharingOfferHandled: false
   property real sharingPromptHeight: Style.space(140)
   readonly property string sharingPromptScreen: targetMonitors.length ? targetMonitors[0] : ""
-  readonly property bool sharingOfferPending: preferences.offerSnoozeWhenSharing && sharingActive && !sharingOfferHandled && !doNotDisturb && !globalSnoozeUntil
+  readonly property bool sharingOfferPending: !settingsLoading && preferences.offerSnoozeWhenSharing && sharingActive && !sharingOfferHandled && !doNotDisturb && !globalSnoozeUntil
   onSharingActiveChanged: sharingOfferHandled = sharingActive && (doNotDisturb || globalSnoozeUntil > 0)
   onDoNotDisturbChanged: {
     if (doNotDisturb && sharingActive)
@@ -285,7 +308,7 @@ Item {
       return
     if (kind === "snooze") {
       if (snoozeSource(Features.source(row), value) !== "ok")
-        finishAction(row.key, "Could not snooze this sender. Resume an existing snooze and try again.")
+        finishAction(row.key, settingsLoading ? "Notification settings are loading. Try again." : "Could not snooze this sender. Resume an existing snooze and try again.")
       return
     }
     if (kind === "exec") {
@@ -2711,69 +2734,42 @@ Item {
 
   // ---------------------------------------------------- settings persistence
 
-  FileView {
-    id: settingsFile
-    // Bound only after the one-time migration has carried DND over.
-    path: service.migrationState !== "pending" ? service.settingsPath : ""
-    watchChanges: false
-    atomicWrites: true
-    printErrors: false
-    onLoaded: service.loadSettings(text())
-    onLoadFailed: function (error) {
-      // Migration creates first-use settings. A later failed read must never enable writes.
-      if (path && (service.migrationState === "complete" || error !== FileViewError.FileNotFound))
+  readonly property SettingsWriter settingsWriter: SettingsStore.sharedWriter(Qt.resolvedUrl("SettingsWriter.qml"), Quickshell)
+  property string settingsRevision: ""
+  property bool settingsReadPending: false
+
+  Connections {
+    target: service.settingsWriter
+    function onFinished(previous: string, revision: string) {
+      if (service.settingsRevision !== previous)
+        return
+      service.settingsRevision = revision
+      if (!revision)
+        service.reportPersistenceError("Could not save notification settings. Restore the file and reload the service.")
+    }
+    function onFailedChanged() {
+      service.pokeCenter("preferences")
+    }
+    function onIdle() {
+      service.readSettings()
+    }
+  }
+
+  function readSettings() {
+    if (!settingsReadPending || service.settingsWriter.busy)
+      return
+    settingsReadPending = false
+    enqueueHelperJob("settings-read", {}, function (ok, out) {
+      var state = ok ? NotificationLogic.parseSettings(out) : null
+      service.settingsWriter.failed = !state
+      if (state) {
+        persisted.doNotDisturb = state.dnd
+        service.snoozes = Features.quietState(state.snoozes, Date.now())
+        service.settingsRevision = state.revision
+      } else
         service.reportPersistenceError("Could not read notification settings")
-    }
-  }
-
-  Timer {
-    id: settingsSaveTimer
-    interval: 200
-    repeat: false
-    onTriggered: service.flushSettings()
-  }
-
-  function scheduleSettingsSave() {
-    if (!service.settingsLoaded)
-      return
-    settingsSaveTimer.restart()
-  }
-
-  property bool settingsLoaded: false
-
-  function loadSettings(raw) {
-    // FileView can fire onLoaded more than once during startup — the implicit
-    // preload when `path` resolves, plus the explicit `settingsFile.reload()`
-    // in Component.onCompleted can both end up calling here.
-    if (service.settingsLoaded || service.migrationState === "pending")
-      return
-    var parsed = NotificationLogic.parseSettings(raw)
-    if (parsed.error) {
-      service.reportPersistenceError("Could not read notification settings")
-      return
-    }
-
-    if (parsed.dnd !== null) {
-      service._hydrating = true
-      persisted.doNotDisturb = parsed.dnd
-      service._hydrating = false
-    }
-
-    service.snoozes = Features.quietState(parsed.snoozes, Date.now())
-    service.settingsLoaded = true
-    // Versions before the history moved into its own directory kept every
-    // notification in here. Rewrite once so that dead payload doesn't sit in
-    // the file until the next DND toggle happens to clear it.
-    if (parsed.legacy)
-      service.scheduleSettingsSave()
-  }
-
-  function flushSettings() {
-    settingsFile.setText(JSON.stringify({
-      version: 5,
-      dnd: persisted.doNotDisturb,
-      snoozes: snoozes
-    }, null, 2) + "\n")
+      service.settingsLoading = false
+    })
   }
 
   Component.onCompleted: {
@@ -2785,7 +2781,8 @@ Item {
     enqueueHelperJob("migrate", {}, function (ok) {
       if (!ok)
         service.reportPersistenceError("Could not prepare the notification state directory")
-      service.migrationState = ok ? "complete" : "failed"
+      service.settingsReadPending = true
+      service.readSettings()
       service.loadApprovals()
       service.sweepOrphanImages()
       service.enqueueHelperJob("read", {}, function (readOk, out) {
@@ -2797,8 +2794,7 @@ Item {
     })
   }
 
-  Component.onDestruction: if (settingsSaveTimer.running)
-    flushSettings()
+  Component.onDestruction: service.settingsWriter.flush()
 
   // ---------------------------------------------------- IPC
 
@@ -2820,13 +2816,7 @@ Item {
       return service.snoozeSource("*", minutes)
     }
     function unsnooze(key: string): string {
-      if (!key)
-        return service.resumeSnoozes()
-      var next = Object.assign({}, service.snoozes)
-      delete next[key]
-      service.snoozes = next
-      service.scheduleSettingsSave()
-      return "ok"
+      return service.resumeSnoozes(key)
     }
     function snoozes(): string {
       return JSON.stringify(service.snoozes)
@@ -2837,15 +2827,13 @@ Item {
     }
 
     function toggleDnd(): string {
-      service.setDoNotDisturb(!service.doNotDisturb)
-      return dndState()
+      return service.setDoNotDisturb(!service.doNotDisturb)
     }
 
     function setDnd(value: string): string {
       var v = String(value || "").toLowerCase()
       var on = v === "true" || v === "1" || v === "on" || v === "yes"
-      service.setDoNotDisturb(on)
-      return dndState()
+      return service.setDoNotDisturb(on)
     }
 
     function isDnd(): string {
@@ -3806,7 +3794,8 @@ Item {
         settings: service.preferences,
         error: service.configError,
         saving: service.preferenceSaving,
-        saveError: service.preferenceError
+        saveError: service.preferenceError,
+        settingsPersistenceError: service.settingsWriter.failed ? "Notification settings could not be saved. Check the settings file and reload the service." : ""
       })
     }
     // Foamy writes its own shell.json entry; the center only asks.

@@ -49,11 +49,15 @@ function source(row) {
 function quietState(raw, now) {
   var result = {}
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return result
-  Object.keys(raw).slice(0, 128).forEach(function(key) {
-    var until = raw[key]
-    if ((key === "*" || /^(app|web):.{1,256}$/.test(key)) && typeof until === "number" && isFinite(until) && until > now && until <= now + 86400000)
+  var keys = Object.keys(raw), count = 0
+  // Unknown and expired entries stay on disk and do not consume active slots.
+  for (var i = 0; i < keys.length && count < 128; i++) {
+    var key = keys[i], until = raw[key]
+    if ((key === "*" || /^(app|web):.{1,256}$/.test(key)) && typeof until === "number" && isFinite(until) && until > now && until <= now + 86400000) {
       result[key] = until
-  })
+      count++
+    }
+  }
   return result
 }
 function isSharing(properties) {
