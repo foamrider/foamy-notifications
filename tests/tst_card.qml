@@ -133,6 +133,50 @@ Item {
       compare(feature.count, 0)
       card.timestamp = 0
     }
+    function test_header_controls_align_with_the_time() {
+      card.snoozeAvailable = true
+      card.timestamp = new Date(2026, 0, 1, 9, 54).getTime()
+      card.actions = [
+        {
+          identifier: "a",
+          text: "One"
+        },
+        {
+          identifier: "b",
+          text: "Two"
+        },
+        {
+          identifier: "c",
+          text: "Three"
+        }
+      ]
+      mouseMove(card, 40, 20)
+      tryCompare(findChild(card, "notificationSnooze"), "opacity", 1)
+      waitForRendering(card)
+      const image = grabImage(card)
+      // Measure the visible ink. The button boxes can line up even when their glyphs do not.
+      function inkCenter(name) {
+        const item = findChild(card, name), at = item.mapToItem(card, 0, 0)
+        let top = image.height, bottom = -1
+        for (let y = Math.ceil(at.y); y < at.y + item.height; ++y) {
+          for (let x = Math.ceil(at.x); x < at.x + item.width; ++x) {
+            if (Math.abs(image.pixel(x, y).r - card.headerFill.r) > 0.2) {
+              top = Math.min(top, y)
+              bottom = Math.max(bottom, y)
+            }
+          }
+        }
+        verify(bottom >= top, name + " is drawn")
+        return (top + bottom) / 2
+      }
+      const clock = inkCenter("notificationSnooze")
+      verify(Math.abs(inkCenter("notificationTime") - clock) <= 1, "the timestamp is centered beside the clock")
+      for (const name of ["moreActionsButton", "dismissButton"]) {
+        const center = inkCenter(name)
+        verify(Math.abs(center - clock) <= 0.5, name + " center " + center + " vs clock " + clock)
+      }
+      card.timestamp = 0
+    }
     function test_copy_feedback_keeps_focus_and_button_size() {
       card.actions = []
       card.width = 280
@@ -169,6 +213,19 @@ Item {
     // ui.py runs this file in a dark theme with a dim red (2.70:1 on its
     // background): the error line and a critical card's glyph and edge must
     // still read at 4.5:1 on the fill each is drawn on.
+    function test_a_long_glyph_stays_in_its_icon_box() {
+      // 64 full blocks in the accent colour would draw a band across the
+      // header, like the command approval prompt's (CommandApproval.qml).
+      card.glyph = "\u2588".repeat(64)
+      waitForRendering(card)
+      var glyph = findChild(card, "notificationGlyph")
+      verify(glyph.visible)
+      verify(glyph.implicitWidth > card.width / 2, "the glyph is not long enough to prove anything")
+      var at = glyph.mapToItem(card, 0, glyph.height / 2)
+      var drawn = grabImage(card).pixel(card.width / 2, at.y)
+      card.glyph = ""
+      verify(!Qt.colorEqual(drawn, glyph.color), "the glyph is drawn across the header")
+    }
     function test_status_colours_read_on_their_fill() {
       card.urgency = 2
       card.actions = []

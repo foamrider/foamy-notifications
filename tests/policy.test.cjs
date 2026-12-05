@@ -43,6 +43,30 @@ test('normal reading times are bounded and critical persistence is explicit',()=
  const p=P.defaults();assert.equal(P.duration(p,1,0),8000);assert.equal(P.duration(p,2,0),0);
  assert.equal(P.duration(p,1,999999),120000);p.criticalTimeoutSec=20;assert.equal(P.duration(p,2,0),20000);
 });
+test('the omarchy-sticky hint, boolean true or integer 1, keeps a card until it is dismissed, through updates, files and replays',()=>{
+ const p=P.defaults(),sticky=hints=>L.snapshotOf({id:1,summary:'Agent ready',urgency:1,expireTimeout:3000,hints},1000)
+ // As stock 4.6 reads it: true and 1 only.
+ for(const [value,expected] of [[true,true],[1,true],[false,false],[0,false],[2,false],['true',false],['1',false],[null,false],[undefined,false]]) {
+  const snap=sticky({'omarchy-sticky':value})
+  assert.equal(snap.sticky,expected,String(value))
+  assert.equal(P.duration(p,snap.urgency,snap.expireTimeout,snap.sticky),expected?0:8000,String(value))
+ }
+ assert.equal(sticky(null).sticky,false)
+ // A low card with the hint waits too, and a critical one keeps its configured time only without it.
+ assert.equal(P.duration(p,0,0,true),0);p.criticalTimeoutSec=20;assert.equal(P.duration(p,2,0,true),0)
+ // An update (replaces_id) that only adds or drops the hint changes the card.
+ assert.equal(L.popupRowChanged(sticky({}),sticky({'omarchy-sticky':true})),true)
+ // The popup file and the history keep it; a restored sticky card never counts as expired.
+ const saved=JSON.stringify({...sticky({'omarchy-sticky':true}),timestamp:1})
+ const [restored]=L.parsePopupFiles(saved,1)
+ assert.equal(restored.sticky,true);assert.equal(L.popupExpired(restored,P.duration(p,restored.urgency,restored.expireTimeout,restored.sticky),1e12),false)
+ assert.equal(L.historyRows(saved,[],1)[0].sticky,true)
+ // Only a stored true is sticky.
+ assert.equal(L.parsePopupFiles(JSON.stringify({timestamp:1,originalId:1,sticky:'true'}),1)[0].sticky,false)
+ // Identical cards share one lifetime, so a sticky one never merges with one that expires.
+ assert.equal(P.groups([row(2,{sticky:true}),row(1)],true).length,2)
+ assert.equal(P.groups([row(2,{sticky:true}),row(1,{sticky:true})],true).length,1)
+});
 test('exact duplicates group while separate actions and senders remain distinct',()=>{
  let groups=P.groups([row(3),row(2),row(1,{execArgv:'["other"]'})],true);
  assert.deepEqual(groups.map(g=>g.keys.length),[2,1]);assert.equal(groups[0].key,'1003-3');
@@ -73,6 +97,12 @@ test('sender markup never manufactures an image tag and command arguments stay s
  for(const bad of ['echo unsafe','','[]','{}','[1]','[""]','["-rf"]',JSON.stringify(['a\u0000b']),JSON.stringify(Array(33).fill('ls')),JSON.stringify(['ls','x'.repeat(4097)])])
   assert.equal(L.parseExecArgv(bad),null,bad.slice(0,60));
  assert.deepEqual(L.parseExecArgv('["printf","$(touch nope)"]'),['printf','$(touch nope)']);
+ // A lone surrogate has no UTF-8 form: the helper's pipe and the launcher would
+ // each send another argv than the one shown. A pair is one character and stays.
+ for(const bad of ['["prog","x\\ud800y"]','["prog","x\\udc00"]','["prog","\\ud800"]','["\\udfff"]','["prog","\\ud83d\\ud83d"]'])
+  assert.equal(L.parseExecArgv(bad),null,bad);
+ assert.deepEqual(L.parseExecArgv('["prog","a\\ud83d\\ude00b"]'),['prog','a\u{1F600}b']);
+ assert.equal(L.parseExecActions(JSON.stringify([{label:'Open',argv:['prog','x\ud800']}])),null);
  assert.deepEqual(L.parseExecArgv(JSON.stringify(['ls',...Array(31).fill('x'.repeat(4096))]))?.length,32);
 });
 

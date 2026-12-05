@@ -42,6 +42,11 @@ context_started = base / "context-started"
 crash = base / "crash"
 # While it exists, every context query fails at once.
 context_fail = base / "context-fail"
+# While it exists, the worker takes a job and never answers it (a hung helper).
+hang = base / "hang"
+# While it exists, the answer to a click's approval check ("allowed") waits.
+allowed_stall = base / "allowed-stall"
+allowed_started = base / "allowed-started"
 # One "start <time>" or "crash <time>" line per event; CLOCK_MONOTONIC is
 # system-wide, so the times of different worker processes compare.
 serve_events = base / "serve-events"
@@ -50,7 +55,7 @@ helper.write_text(
     "#!"
     + sys.executable
     + """
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 real = str(Path(__file__).with_name('foamy-notifications-helper-real'))
 def stall(flag, started, seconds):
@@ -81,10 +86,24 @@ if sys.argv[1:] == ['serve']:
         if crash_now():
             event('crash')
             os._exit(1)
+        if Path(HANG).exists():
+            # Reply only after TERM, then wait for EOF or the kill fallback.
+            def late_reply(sig, frame):
+                event('late')
+                print(json.dumps({'id': json.loads(line)['id'], 'ok': True}), flush=True)
+            signal.signal(signal.SIGTERM, late_reply)
+            event('hang')
+            for unexpected in sys.stdin.buffer:
+                event('misdelivered')
+            break
         try:
             job = json.loads(line)
         except ValueError:
             job = {}
+        if isinstance(job, dict) and job.get('op') == 'allowed' and not stall(ALLOWED_STALL, ALLOWED_STARTED, 20):
+            reply = {'id': job.get('id'), 'ok': False, 'out': '', 'error': 'test worker stall timed out'}
+            sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()
+            continue
         if isinstance(job, dict) and job.get('op') == 'write' and not stall(STALL, STARTED, 30):
             reply = {'id': job.get('id'), 'ok': False, 'out': '', 'error': 'test worker stall timed out'}
             sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()
@@ -99,6 +118,9 @@ if sys.argv[1:] == ['context'] and not stall(CONTEXT_STALL, CONTEXT_STARTED, 15)
     print('foamy.notifications: test worker stall timed out', file=sys.stderr); sys.exit(1)
 os.execv(real, [real] + sys.argv[1:])
 """.replace("CONTEXT_FAIL", repr(str(context_fail)))
+    .replace("ALLOWED_STALL", repr(str(allowed_stall)))
+    .replace("ALLOWED_STARTED", repr(str(allowed_started)))
+    .replace("HANG", repr(str(hang)))
     .replace("SERVE_EVENTS", repr(str(serve_events)))
     .replace("CRASH", repr(str(crash)))
     .replace("CONTEXT_STALL", repr(str(context_stall)))
@@ -125,6 +147,9 @@ cli = base / "bin"
 cli.mkdir()
 (cli / "hyprctl").write_text('#!/bin/sh\nprintf "[]\\n"\n')
 (cli / "hyprctl").chmod(0o755)
+# The approval prompt needs a named output even in this windowless fixture.
+screens = base / "screens.json"
+screens.write_text(json.dumps({"screens": [{"name": "TEST-1", "width": 1280, "height": 720}]}))
 env = dict(
     os.environ,
     HOME=str(home),
@@ -132,7 +157,7 @@ env = dict(
     XDG_STATE_HOME=str(base / "state"),
     XDG_RUNTIME_DIR=str(runtime),
     PATH=str(cli) + ":" + os.environ["PATH"],
-    QT_QPA_PLATFORM="offscreen",
+    QT_QPA_PLATFORM=f"offscreen:configfile={screens}",
     QT_QUICK_BACKEND="software",
     QT_QPA_PLATFORMTHEME="basic",
     QT_STYLE_OVERRIDE="Fusion",
@@ -174,7 +199,7 @@ def wait(check, label, seconds=10):
     raise AssertionError(label + " " + json.dumps(state()))
 
 
-def send(title, icon="foot", replace=0):
+def send(title, icon="foot", replace=0, hints="{'urgency': <byte 2>}"):
     result = subprocess.check_output(
         [
             "gdbus",
@@ -192,7 +217,7 @@ def send(title, icon="foot", replace=0):
             title,
             "Working text",
             "[]",
-            "{'urgency': <byte 2>}",
+            hints,
             "0",
         ],
         env=env,
@@ -561,6 +586,24 @@ try:
         "a failed context query delivers the card",
     )
     context_fail.unlink()
+    # The helper does not answer a click's approval check: after 2 s the
+    # prompt opens anyway (approvalCheckLate), and the late answer changes
+    # nothing. The command (never run here) is no real program.
+    ipc("notifications", "dismissAll")
+    wait(lambda: state()["popups"] == 0 and not state()["busy"], "approval check setup")
+    allowed_stall.touch()
+    send("Command check", hints="""{'urgency': <byte 1>, 'omarchy-exec-argv': <'["foamy-test-not-run"]'>}""")
+    wait(lambda: state()["popups"] == 1 and not state()["busy"], "the command card shows")
+    ipc("notifications", "invokeLast")
+    wait(lambda: allowed_started.exists() and state()["checking"], "the click asks the helper")
+    asked = time.monotonic()
+    wait(lambda: state()["approval"] is not None, "the prompt opens without the helper's answer", 6)
+    assert time.monotonic() - asked >= 1.5 and not state()["checking"], state()
+    allowed_stall.unlink()
+    time.sleep(0.5)
+    assert state()["approval"] is not None and not state()["busy"], state()
+    ipc("notifications", "dismissAll")
+    wait(lambda: state()["approval"] is None and state()["popups"] == 0, "approval check cleanup")
     # A helper that really dies: the job in flight fails once and is not
     # replayed, restarts back off (1 s, then 2 s, never a 1 Hz loop), and the
     # cards still show while persistence is down.
@@ -603,6 +646,34 @@ try:
         "persistence works again after the restart",
         12,
     )
+    # A helper that hangs on a job: past the job's deadline (30 s) it is
+    # stopped, the job fails once, and the work queued behind it runs after
+    # the restart. Nothing waits for ever.
+    hang.touch()
+    before = len(serve_events.read_text().splitlines())
+    send("Hang")
+    send("Behind the hang")
+    wait(lambda: "hang" in serve_events.read_text().split(), "the worker hangs on a job")
+    hang.unlink()
+    wait(
+        lambda: [line.split()[0] for line in serve_events.read_text().splitlines()[before:]][-1:] == ["start"],
+        "the hung helper is stopped and started again",
+        45,
+    )
+    wait(
+        lambda: (
+            "Behind the hang"
+            in {
+                json.loads(p.read_text())["summary"] for p in (base / "state/foamy-notifications/popups").glob("*.json")
+            }
+        ),
+        "the work queued behind the hung job runs",
+        15,
+    )
+    worker_events = [line.split()[0] for line in serve_events.read_text().splitlines()[before:]]
+    assert "late" in worker_events and "misdelivered" not in worker_events, worker_events
+    log.flush()
+    assert "Notification helper did not answer; restarting it" in (base / "runtime.log").read_text()
     ipc("notifications", "dismissAll")
     ipc("notifications", "clear")
     wait(lambda: not state()["busy"], "crash test cleanup")
@@ -615,7 +686,7 @@ try:
     for unexpected in ["Invalid notification image result", "callback failed", "ReferenceError", "TypeError", "ERROR"]:
         assert not any(unexpected in line for line in lines), output
     print(
-        "PASS: real stalled-worker DND/popup floods, byte/count plateaus, cancellation, oversized intake/replacement rejection, update then close (also before the first insert), cleanup, raw-pixel release/retention replacements, primitive context backlog and recovery, failed context query, helper crash with restart backoff"
+        "PASS: real stalled-worker DND/popup floods, byte/count plateaus, cancellation, oversized intake/replacement rejection, update then close (also before the first insert), cleanup, raw-pixel release/retention replacements, primitive context backlog and recovery, failed context query, a late approval check opens the prompt, helper crash with restart backoff, a hung helper stopped at the job deadline"
     )
     print(
         "DND plateau:",

@@ -194,6 +194,11 @@ Rectangle {
           Text {
             objectName: "notificationGlyph"
             anchors.centerIn: parent
+            // A sender's glyph may be long (64 characters): only about one
+            // shows, so it cannot draw a band like the approval prompt's.
+            width: Math.min(implicitWidth, parent.width * 2)
+            clip: true
+            maximumLineCount: 1
             visible: icon.status !== Image.Ready && faviconIcon.status !== Image.Ready
             text: root.glyph || "\u{f009a}"
             textFormat: Text.PlainText
@@ -222,6 +227,7 @@ Rectangle {
         }
         Controls.AbstractButton {
           id: snoozeButton
+          hoverEnabled: true
           objectName: "notificationSnooze"
           visible: root.snoozeAvailable
           // Reserve the slot so revealing the control does not move the timestamp.
@@ -255,6 +261,7 @@ Rectangle {
         }
         Controls.AbstractButton {
           id: moreButton
+          hoverEnabled: true
           objectName: "moreActionsButton"
           visible: root.overflowActions.length > 0
           Layout.preferredWidth: Style.space(24)
@@ -277,6 +284,7 @@ Rectangle {
         }
         Controls.AbstractButton {
           id: closeButton
+          hoverEnabled: true
           objectName: "dismissButton"
           Layout.preferredWidth: Style.space(24)
           Layout.preferredHeight: Style.space(24)
@@ -286,13 +294,12 @@ Rectangle {
             radius: FoamyStyle.radius
             color: closeButton.hovered ? Util.alpha(root.ink, 0.09) : "transparent"
           }
-          contentItem: Text {
+          contentItem: OpticalGlyph {
             text: "×"
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
             color: Util.alpha(root.ink, 0.7)
-            font.family: root.fontFamily
-            font.pixelSize: FoamyStyle.font.title
+            fontFamily: root.fontFamily
+            fontSize: FoamyStyle.font.title
+            paintedSize: Style.space(8)
           }
           onClicked: root.closeRequested()
         }
@@ -561,6 +568,7 @@ Rectangle {
 
   component FeatureButton: Controls.AbstractButton {
     id: featureButton
+    hoverEnabled: true
     implicitWidth: featureLabel.implicitWidth + Style.space(16)
     implicitHeight: featureLabel.implicitHeight + Style.space(8)
     enabled: !root.busy
@@ -586,6 +594,7 @@ Rectangle {
 
   component ActionButton: Controls.AbstractButton {
     id: actionButton
+    hoverEnabled: true
     required property var actionData
     implicitWidth: label.implicitWidth + Style.space(16)
     implicitHeight: label.implicitHeight + Style.space(8)

@@ -45,12 +45,13 @@ else
 fi
 
 if ((ci || fast)); then
-  skip "the Quickshell runtime tests (render, ui, browser-ui, motion, i18n, preferences-, features-, runtime, overflow-, windows- and queue-runtime, images-ui, layer)"
+  skip "the Quickshell runtime tests (render, approval-render, ui, browser-ui, motion, i18n, preferences-, features-, runtime, overflow-, windows-, queue- and sticky-runtime, images-ui, layer)"
   exit $status
 fi
 # Quickshell must not load an AppImage's bundled libraries (an editor's).
 unset LD_LIBRARY_PATH
 run python3 tests/render.py
+run python3 tests/approval-render.py
 run python3 tests/ui.py
 run python3 tests/browser-ui.py
 run python3 tests/motion.py
@@ -62,6 +63,7 @@ run python3 tests/runtime.py
 run python3 tests/overflow-runtime.py
 run python3 tests/windows-runtime.py
 run python3 tests/queue-runtime.py
+run python3 tests/sticky-runtime.py
 if command -v magick >/dev/null && command -v file >/dev/null; then
   run python3 tests/images-ui.py
 else

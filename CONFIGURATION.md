@@ -81,6 +81,10 @@ lost for lack of room:
   limit of 3, one normal notification followed by three critical alerts
   shows the normal one and the two newest criticals; the first critical
   waits and shows when a slot frees.
+- **Sticky notifications.** The `omarchy-sticky` hint removes the popup
+  timeout. Urgency still decides queue order. A normal sticky card occupies
+  its slot until dismissal, and normal cards waiting behind it move to
+  history after `maxWaitSec`. Restart also applies `restoreMaxAgeSec`.
 - **Rotation.** Among critical alerts the newest win: when the critical
   alerts' slots are full, a newer critical rotates the oldest one back into
   the queue (not to history), and it shows again when a slot frees. So
@@ -290,17 +294,52 @@ icons and app-focus clicks are unaffected, as are notifications with file images
 Foamy keeps its own state in `$XDG_STATE_HOME/foamy-notifications/`
 (normally `~/.local/state/foamy-notifications/`, mode 0700): `popups/` (one
 file per visible or waiting popup), `history/` (newest 100), `images/` (normalized PNGs),
-`state.json` (DND and snoozes) and `handled` (keys of handled notifications,
-newest 1,000, read by Notification Center). Omarchy 4.5 owns
+`state.json` (DND and snoozes), `handled` (keys of handled notifications,
+newest 1,000, read by Notification Center) and `approved-commands.json` (the
+commands you chose **Always allow** for; see README). Omarchy 4.5 owns
 `~/.local/state/omarchy/notifications`; on its first start this version moves
 Foamy's old files out of there once (see README, "Omarchy 4.5"). All writes go
-through one long-lived helper process (`foamy-notifications-helper serve`).
+through one long-lived helper process (`foamy-notifications-helper serve`),
+one job at a time. A job that has no answer after 30 seconds means a hung
+helper: Foamy stops it, that job fails once (a save shows as not saved), and
+the restarted helper runs the jobs that wait.
 
 Notification Center is optional and never touches these files: it reads them
 (paths from `foamy.notifications storeInfo`) and asks Foamy over IPC to drop
 entries (`releaseHistory`, `releaseHistoryBefore`) or change settings
 (`setPreference`). Foamy tells the center about handled clicks with
 `foamy.notification-center.store handled`.
+
+`approved-commands.json` is `{"version": 1, "commands": [[program, arg, …], …],
+"removedPresets": [[program, arg, …], …]}` with no other key, at most 100
+commands and at most 100 removed built-in commands (`removedPresets` is
+optional; see README, "Always-allowed commands"); an entry written twice
+counts once, and Foamy writes each once. Each command is 1–32 strings of at
+most 4,096 characters, without NUL, and a program that is not empty and does
+not start with `-`. The helper reads it only when it is a regular file (not a
+symlink) owned by you, not writable by its group or others, and at most 256
+KiB, and never writes a list larger than that (**Always allow** then fails as
+"full"). A missing file allows the three built-in commands and nothing else.
+A change (Always allow, a removal) holds `approved-commands.lock` in the same
+directory from its read to its replace, and fails as "busy" when another
+helper process holds it for 2 seconds.
+
+Nothing is cached for a run. At each click on a sender's command, Foamy asks
+the helper whether that exact argument list is allowed, and the helper reads
+the file as it is at that moment: an edit, a repaired file or a new state
+directory counts at the next click. A command runs without the prompt only
+when the helper answers "allowed"; a file that breaks a rule (also a
+symlink), a helper that is busy, unavailable or has not answered within 2
+seconds, and a full job queue open the prompt. A file that breaks a rule is
+kept unchanged and asks for every command, the built-in ones too. Foamy does
+not watch the file: the list in Notification Center's settings is read when
+they show it and after Foamy's own writes. When that read fails for another
+reason (the helper is busy or restarting), Foamy reads it again after 1, 2, 4
+… at most 60 seconds; without a helper for this computer it stops trying and
+reports that. A list that cannot be read turns **Always allow** off. A save
+that fails reads the list again, so the list shown is the one in the file.
+Only the approval prompt and your own edit of the file add an entry or bring
+a removed built-in back; Notification Center can list and remove them.
 
 DND bypass trusts `app_name` `omarchy-action` and critical `notify-send`, as
 stock does. Any session-bus client can claim those names, so DND is a courtesy

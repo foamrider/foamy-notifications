@@ -133,37 +133,13 @@ impl PyPath {
 pub fn home() -> Result<PyPath, crate::Error> {
     let raw = match std::env::var_os("HOME") {
         Some(home) => home.into_vec(),
-        None => passwd_home()
-            .ok_or_else(|| crate::Error::Value("Could not determine home directory.".into()))?,
+        None => std::env::home_dir()
+            .ok_or_else(|| crate::Error::Value("Could not determine home directory.".into()))?
+            .into_os_string()
+            .into_vec(),
     };
     let end = raw.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
     Ok(PyPath::new(if end == 0 { b"/" } else { &raw[..end] }))
-}
-
-fn passwd_home() -> Option<Vec<u8>> {
-    // SAFETY: zeroed `passwd` is a valid value of a plain C struct.
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buffer = vec![0 as libc::c_char; 16384];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: all pointers are valid for the call and `buffer` outlives it.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::getuid(),
-            &mut entry,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() || entry.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: on success `pw_dir` is a NUL-terminated string in `buffer`.
-    Some(
-        unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }
-            .to_bytes()
-            .to_vec(),
-    )
 }
 
 /// `$XDG_STATE_HOME`, or `~/.local/state` when it is unset or empty (the

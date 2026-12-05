@@ -158,7 +158,13 @@ try:
     wait(lambda: (runtime / "pipewire-0").exists())
     proc = start()
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
-    send("Chat", "Verification code", "Use code 482913")
+    # The code starts just before the end of the context after "code": it is
+    # still read whole, offered and kept off the disk.
+    send(
+        "Chat",
+        "Account",
+        "Your sign-in code is below. Enter it on the device that asked, within 10 short minutes: 482913",
+    )
     wait(lambda: state()["popups"] == 1 and not state()["busy"])
     assert not any("482913" in p.read_text() for p in files()), "code leaked to persisted state"
     # A code the card does not offer is never copied; the offered one is, and
@@ -183,6 +189,18 @@ try:
     wait(lambda: state()["popups"] == 1 and not state()["busy"])
     ipc("notifications", "dismissAll")
     wait(lambda: state()["popups"] == 0 and not state()["busy"])
+    send(
+        "Chromium",
+        "Your verification code",
+        "https://accounts.example.org\nEnter these digits on the device you used to sign in within a minute: 760831",
+    )
+    wait(lambda: state()["popups"] == 1 and not state()["busy"])
+    ipc("feature-test", "offer", "code", "760831")
+    wait(lambda: "copy 760831" in clipboard.read_text().splitlines(), label="browser code offered")
+    assert not any("760831" in p.read_text() for p in files()), "browser code leaked to popup storage"
+    ipc("notifications", "dismissAll")
+    wait(lambda: state()["popups"] == 0 and not state()["busy"])
+    assert not any("760831" in p.read_text() for p in files()), "browser code leaked to history"
     # Do not disturb and the snooze are saved and come back after a restart.
     ipc("notifications", "setDnd", "on")
     saved = home / ".local/state/foamy-notifications/state.json"
