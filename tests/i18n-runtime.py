@@ -129,4 +129,4 @@ ShellRoot {
         or any(e in output for e in ["ReferenceError", "TypeError", "Unable to assign"])
     ):
         raise AssertionError(output)
-    print(source.name, "4.5 live no/da/en/ar/no with card bindings and RTL passed")
+    print(source.name, "language changes no/da/en/ar/no with card bindings and RTL passed")

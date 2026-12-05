@@ -58,8 +58,8 @@ Service.qml: block-scope-var-declaration: var declaration in block scope is hois
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var data = JSON.parse(contextOutput.text)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var data = JSON.parse(job.payload)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var duplicate = false
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var duration = durationFor(entry.urgency, entry.expireTimeout)
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var duration = durationFor(shown.urgency, shown.expireTimeout)
+Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var duration = durationFor(entry)
+Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var duration = durationFor(shown)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var entry = entries[i]
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var group = displayGroups[i]
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var group = groups[g]
