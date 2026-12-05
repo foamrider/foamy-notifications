@@ -6,22 +6,36 @@ import "kit/FoamyNative.js" as FoamyNative
 QtObject {
   id: writer
 
+  // The last confirmed read or save outlives the Loader that requested it.
+  property var confirmedState: null
   property var pending: null
   property var sending: null
   property string pluginDir: ""
-  property bool failed: false
   readonly property bool busy: !!pending || !!sending
-  signal finished(string previous, string revision)
+  signal saveFailed
   signal idle
 
-  function stage(dir, revision, patch) {
-    if (!revision) {
-      failed = true
+  // The result belongs to the writer even when no Loader is listening.
+  function settle(previous, revision) {
+    if (!confirmedState || confirmedState.phase !== "writable" || confirmedState.revision !== previous)
       return
+    if (revision) {
+      confirmedState = {
+        phase: "writable",
+        revision: revision
+      }
+    } else {
+      confirmedState = {
+        phase: "sessionOnly",
+        reason: "save"
+      }
+      saveFailed()
     }
+  }
+
+  function stage(dir, revision, patch) {
     if ((pending && pending.revision !== revision) || (sending && sending.revision !== revision)) {
-      failed = true
-      finished(revision, "")
+      settle(revision, "")
       return
     }
     pluginDir = dir
@@ -35,8 +49,7 @@ QtObject {
     // Bound one in-flight batch and one pending batch even under repeated IPC edits.
     if (Object.keys(next.snoozes).length > 256) {
       pending = null
-      failed = true
-      finished(revision, "")
+      settle(revision, "")
       return
     }
     pending = next
@@ -65,13 +78,13 @@ QtObject {
         console.warn("foamy.notifications: invalid settings save reply")
       }
     }
-    failed = !revision
-    if (failed) {
+    // Pending edits were staged against the old revision; they cannot be saved now.
+    if (!revision) {
       pending = null
       console.warn("foamy.notifications: could not save notification settings")
     } else if (pending)
       pending.revision = revision
-    finished(previous, revision)
+    settle(previous, revision)
     sending = null
     if (pending)
       Qt.callLater(flush)

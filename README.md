@@ -424,8 +424,11 @@ to `omarchy-shell`. Shared files are listed in `tests/shared-files.sha256`.
 The `preferences` reply includes `settingsPersistenceError` for DND and timed
 snoozes. An empty string means there is no known settings persistence error.
 A failure returns a fixed recovery message and triggers
-`peerChanged("preferences")`. Later edits keep the error available until
-Foamy reads valid settings on reload or successfully saves an edit.
+`peerChanged("preferences")`. Later edits apply to the session only and keep
+the error available until Foamy reads valid settings on reload; a save that
+started before the failure and finishes after it does not clear it. Each
+reload triggers `peerChanged("preferences")` again once it has read the
+settings, or failed to.
 
 `storeInfo` has `"commandApproval": true`: this Foamy runs a sender's command
 only after the user approved it in Foamy's own prompt, and its click and button

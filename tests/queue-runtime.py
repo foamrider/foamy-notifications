@@ -364,10 +364,15 @@ try:
     next_snoozes = json.loads(ipc("notifications", "snoozes"))
     assert set(next_snoozes) == {"*"}
     settings_gate.unlink()
-    wait(
-        lambda: json.loads(settings.read_text()) == {"version": 5, "dnd": False, "snoozes": next_snoozes},
-        "both acknowledged saves reached disk",
-    )
+
+    def both_batches_saved():
+        try:
+            return json.loads(settings.read_text()) == {"version": 5, "dnd": False, "snoozes": next_snoozes}
+        except FileNotFoundError:
+            # An unlocked reader may see the interval between claim and publication.
+            return False
+
+    wait(both_batches_saved, "both acknowledged saves reached disk")
     print("PASS startup edits are refused while the settings reply waits; both acknowledged save batches reached disk")
     assert ipc("notifications", "unsnooze", "") == "ok"
     wait(lambda: not state()["busy"], "startup", 30)
