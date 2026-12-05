@@ -1,13 +1,13 @@
 # Foamy Notifications
 
-Compact notification popups for Omarchy 4.5, styled to match
+Compact notification popups for Omarchy 4.5 or 4.6, styled to match
 [Foamy Notification Center](https://github.com/foamrider/foamy-notification-center).
 
 ![Foamy Notifications: a grouped chat message with actions, a screen recording with Omarchy action buttons, and a critical sign-in code alert with a copy button](preview.png)
 
 ## Install
 
-Requires Omarchy 4.5, Quickshell and the standard Omarchy tools (including `hyprctl` and
+Requires Omarchy 4.5 or 4.6, Quickshell and the standard Omarchy tools (including `hyprctl` and
 `omarchy-shell`) on an x86_64 or aarch64 CPU: persistence, window focus and
 favicons run in the bundled helper (`bin/<arch>/foamy-notifications-helper`),
 so no Python is needed. On other CPUs popups still show, but nothing is saved,
