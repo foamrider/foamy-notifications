@@ -69,6 +69,11 @@
 //!   stock files stay) and writes `state.json` (`{"version": 5, "dnd",
 //!   "snoozes"}` from `omarchy/notifications.json`, else `quiet.json`).
 //!   Prints `{"migrated": true, "moved": n}` or `{"migrated": false}`.
+//! - `settings-read {}`: returns the DND and snooze view and an opaque revision
+//!   of the resolved settings file (limit 256 KiB).
+//! - `settings-save {revision, dnd?, snoozes?}`: changes only the specified
+//!   settings in that revision. A snooze deadline sets its source; null removes it.
+//!   Returns the published revision or fails on conflict.
 //! - `focus {app, desktopEntry, body, mappings}`: reads `hyprctl -j clients`
 //!   and picks exactly one window: for a Chromium-family sender (an app
 //!   name with the word `chrome`, `chromium`, `vivaldi`, `brave`, `msedge`
@@ -153,6 +158,7 @@ mod images;
 mod ops;
 mod paths;
 mod pyjson;
+mod settings;
 mod sha;
 
 use paths::PyPath;
@@ -326,6 +332,8 @@ fn operation(name: &str) -> Option<Operation> {
         "drop" => ops::drop,
         "sweep" => ops::sweep,
         "migrate" => ops::migrate,
+        "settings-read" => settings::read,
+        "settings-save" => settings::save,
         "approvals" => approvals::approvals,
         "allowed" => approvals::allowed,
         "approve" => approvals::approve,

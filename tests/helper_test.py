@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -732,6 +733,157 @@ class HelperTest(unittest.TestCase):
         (old / "1100-3.json").write_text(json.dumps({"timestamp": 1100, "originalId": 3, "summary": "Stock"}))
         self.assertEqual(json.loads(self.box.ok("migrate", {})), {"migrated": False})
         self.assertTrue((old / "1100-3.json").exists())
+
+    def test_changed_settings_are_preserved_and_reported(self):
+        self.box.ok("migrate")
+        path = self.box.base / "state.json"
+        initial = {"version": 5, "dnd": False, "snoozes": {"future:project": {"label": "Review", "number": 10**60 + 1}}}
+        path.write_text(json.dumps(initial))
+        loaded = json.loads(self.box.ok("settings-read"))
+        request = {"revision": loaded["revision"], "dnd": True, "snoozes": {"app:Mail": 10000}}
+        with path.open("r+") as editor:
+            self.assertNotEqual(
+                self.box.run("settings-save", request).returncode, 0, "an open editor must retain its document"
+            )
+            self.assertEqual(json.load(editor), initial)
+        saved = json.loads(self.box.ok("settings-save", request))
+        updated = json.loads(path.read_text())
+        self.assertEqual(updated["snoozes"], {**initial["snoozes"], "app:Mail": 10000})
+        self.assertTrue(updated["dnd"])
+        # An editor saves a byte-identical copy under a new inode.
+        newer = self.box.base / "editor-save"
+        newer.write_bytes(path.read_bytes())
+        newer.replace(path)
+        self.assertNotEqual(self.box.run("settings-save", {"revision": saved["revision"], "dnd": False}).returncode, 0)
+        self.assertEqual(json.loads(path.read_text()), updated)
+
+        refreshed = json.loads(self.box.ok("settings-read"))
+        path.write_text(json.dumps({**updated, "notes": "keep"}))
+        self.assertNotEqual(
+            self.box.run("settings-save", {"revision": refreshed["revision"], "dnd": False}).returncode, 0
+        )
+        self.assertEqual(json.loads(path.read_text())["notes"], "keep")
+
+    def test_managed_settings_keep_access_and_attributes(self):
+        self.box.ok("migrate")
+        state = self.box.base / "state.json"
+        managed = self.box.root / "managed.json"
+        state.rename(managed)
+        state.symlink_to(managed)
+        managed.chmod(0o640)
+
+        def edit():
+            revision = json.loads(self.box.ok("settings-read"))["revision"]
+            return self.box.run("settings-save", {"revision": revision, "dnd": True})
+
+        before = managed.stat()
+        self.assertEqual(edit().returncode, 0)
+        after = managed.stat()
+        self.assertEqual((after.st_mode, after.st_uid, after.st_gid), (before.st_mode, before.st_uid, before.st_gid))
+        self.assertTrue(state.is_symlink())
+        self.assertTrue(json.loads(managed.read_bytes())["dnd"])
+        # Special mode bits and a different owning group may also require refusal.
+        for mode, group in [(0o1640, after.st_gid)] + [(0o640, gid) for gid in os.getgroups() if gid != after.st_gid][
+            :1
+        ]:
+            os.chown(managed, -1, group)
+            managed.chmod(mode)
+            original = managed.stat()
+            edit()
+            current = managed.stat()
+            self.assertEqual((current.st_mode, current.st_gid), (original.st_mode, original.st_gid))
+        os.chown(managed, -1, after.st_gid)
+        managed.chmod(0o640)
+        # The editor's note and a read-only grant for a named user must survive.
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perm, who)
+            for tag, perm, who in [
+                (1, 6, 0xFFFFFFFF),
+                (2, 4, 65534),
+                (4, 0, 0xFFFFFFFF),
+                (16, 4, 0xFFFFFFFF),
+                (32, 0, 0xFFFFFFFF),
+            ]
+        )
+        for name, value in [("user.review", b"checked"), ("system.posix_acl_access", acl)]:
+            with self.subTest(attribute=name):
+                os.setxattr(managed, name, value)
+                original = managed.stat()
+                content = managed.read_bytes()
+                result = edit()
+                self.assertEqual(os.getxattr(managed, name), value)
+                if result.returncode:
+                    self.assertEqual(managed.stat().st_ino, original.st_ino)
+                    self.assertEqual(managed.read_bytes(), content)
+                    self.assertTrue(result.stderr.strip())
+                os.removexattr(managed, name)
+
+    def test_interrupted_publish_recovers_the_managed_original(self):
+        self.box.ok("migrate")
+        state = self.box.base / "state.json"
+        managed = self.box.root / "managed.json"
+        state.rename(managed)
+        state.symlink_to(managed)
+        loaded = json.loads(self.box.ok("settings-read"))
+        saved = json.loads(self.box.ok("settings-save", {"revision": loaded["revision"], "dnd": True}))
+        original = managed.read_bytes()
+        recovery = next(self.box.root.glob(".foamy-settings-*"))
+        held = recovery / ("held-" + saved["revision"].split(".")[0])
+        managed.rename(held)
+        self.box.ok("migrate")
+        self.assertTrue(state.is_symlink())
+        self.assertEqual(managed.read_bytes(), original)
+        self.assertFalse(held.exists())
+        # A successful editor save during an interruption wins; its predecessor is recoverable.
+        managed.rename(held)
+        newer = json.dumps({"version": 5, "dnd": False, "snoozes": {}}).encode()
+        managed.write_bytes(newer)
+        self.box.ok("migrate")
+        self.assertEqual(managed.read_bytes(), newer)
+        self.assertIn(original, [entry.read_bytes() for entry in recovery.iterdir() if entry.is_file()])
+
+    def test_unrecognized_destination_defers_legacy_import_until_restored(self):
+        old = self.box.state / "omarchy/notifications.json"
+        old.parent.mkdir(parents=True)
+        old.write_text('{"version":3,"dnd":true}')
+        self.box.base.mkdir()
+        state = self.box.base / "state.json"
+        state.write_text('{"title":"Agenda"}')
+        self.assertNotEqual(self.box.run("migrate", {}).returncode, 0)
+        self.assertFalse((self.box.base / ".migrated-from-omarchy-notifications").exists())
+        state.rename(self.box.base / "agenda.json")
+        self.box.ok("migrate")
+        self.assertTrue(json.loads(state.read_text())["dnd"])
+
+    def test_migration_waits_for_recognized_legacy_settings(self):
+        old = self.box.state / "omarchy/notifications.json"
+        old.parent.mkdir(parents=True)
+        state = self.box.base / "state.json"
+        marker = self.box.base / ".migrated-from-omarchy-notifications"
+        for document in ({"entries": ["meeting"]}, {"version": 2, "dnd": True, "pending": {}, "past": []}):
+            original = json.dumps(document)
+            old.write_text(original)
+            self.assertNotEqual(self.box.run("migrate", {}).returncode, 0, "accepted an unknown legacy document")
+            self.assertEqual(old.read_text(), original)
+            self.assertFalse(state.exists())
+            self.assertFalse(marker.exists())
+
+        for document in (
+            {"version": 1, "dnd": True, "entries": []},
+            {"version": 2, "dnd": True, "pending": [], "past": []},
+            {"version": 3, "dnd": True},
+            {"version": 4, "dnd": True, "snoozes": {"app:Mail": 15}},
+        ):
+            with self.subTest(version=document["version"]):
+                original = json.dumps(document)
+                old.write_text(original)
+                self.box.ok("migrate")
+                self.assertEqual(
+                    json.loads(state.read_text()), {"version": 5, "dnd": True, "snoozes": document.get("snoozes", {})}
+                )
+                self.assertEqual(old.read_text(), original)
+                state.unlink()
+                marker.unlink()
 
     def test_migration_reads_dnd_from_stock_quiet_after_the_4_5_migration(self):
         old = self.box.state / "omarchy/notifications"

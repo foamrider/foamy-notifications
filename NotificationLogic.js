@@ -516,25 +516,18 @@ function historyEntry(value, normalUrgency) {
   }
 }
 
-// The settings file (state.json) holds the last-set DND preference and the
-// snoozes; history is a directory of files. Older versions kept
-// `pending`/`past` (and, older still, `entries`) arrays in their settings
-// file; their presence is reported so the service can rewrite the file
-// without the dead payload.
+// The helper validates the disk format. Its revision identifies the exact
+// bytes and inode that supplied this view of DND and snoozes.
 function parseSettings(raw) {
   try {
-    var parsed = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
-      return { error: true }
-    return {
-      error: false,
-      dnd: typeof parsed.dnd === "boolean" ? parsed.dnd : null,
-      snoozes: parsed.snoozes,
-      legacy: !!(parsed.pending || parsed.past || parsed.entries)
-    }
+    var state = JSON.parse(raw)
+    if (state && typeof state.revision === "string" && /^[0-9a-f]{64}\.-?[0-9]+\.[0-9]+$/.test(state.revision) &&
+        typeof state.dnd === "boolean" && state.snoozes && typeof state.snoozes === "object" && !Array.isArray(state.snoozes))
+      return state
   } catch (e) {
-    return { error: true }
+    // An invalid helper reply cannot enable writes.
   }
+  return null
 }
 
 // ---------------------------------------------------- popup persistence

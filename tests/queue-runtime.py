@@ -50,6 +50,8 @@ allowed_started = base / "allowed-started"
 # One "start <time>" or "crash <time>" line per event; CLOCK_MONOTONIC is
 # system-wide, so the times of different worker processes compare.
 serve_events = base / "serve-events"
+settings_gate = base / "settings-gate"
+settings_started = base / "settings-started"
 # Stall selected writes/context queries, not startup restoration. The timeout also protects failed tests.
 helper.write_text(
     "#!"
@@ -109,17 +111,24 @@ if sys.argv[1:] == ['serve']:
             sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()
             continue
         worker.stdin.write(line); worker.stdin.flush()
-        sys.stdout.buffer.write(worker.stdout.readline()); sys.stdout.flush()
+        response = worker.stdout.readline()
+        if job.get('op') == 'settings-read' and not stall(SETTINGS_GATE, SETTINGS_STARTED, 15):
+            sys.exit(1)
+        sys.stdout.buffer.write(response); sys.stdout.flush()
     worker.stdin.close()
     sys.exit(worker.wait())
 if sys.argv[1:] == ['context'] and Path(CONTEXT_FAIL).exists():
     sys.exit(1)
 if sys.argv[1:] == ['context'] and not stall(CONTEXT_STALL, CONTEXT_STARTED, 15):
     print('foamy.notifications: test worker stall timed out', file=sys.stderr); sys.exit(1)
+if sys.argv[1:] == ['settings-save'] and not stall(SETTINGS_GATE, SETTINGS_STARTED, 4):
+    sys.exit(1)
 os.execv(real, [real] + sys.argv[1:])
 """.replace("CONTEXT_FAIL", repr(str(context_fail)))
     .replace("ALLOWED_STALL", repr(str(allowed_stall)))
     .replace("ALLOWED_STARTED", repr(str(allowed_started)))
+    .replace("SETTINGS_GATE", repr(str(settings_gate)))
+    .replace("SETTINGS_STARTED", repr(str(settings_started)))
     .replace("HANG", repr(str(hang)))
     .replace("SERVE_EVENTS", repr(str(serve_events)))
     .replace("CRASH", repr(str(crash)))
@@ -167,6 +176,11 @@ for key in ["DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"]:
 cli_path = env["PATH"].split(":")[0]
 testhost.make(base, app, env, session_bus=os.environ["DBUS_SESSION_BUS_ADDRESS"])
 env["PATH"] = cli_path + ":" + env["PATH"]
+settings = base / "state/foamy-notifications/state.json"
+settings.parent.mkdir(parents=True, exist_ok=True)
+saved_snoozes = {"app:Chat": int(time.time() * 1000) + 3600000}
+settings.write_text(json.dumps({"version": 5, "dnd": True, "snoozes": saved_snoozes}))
+settings_gate.touch()
 log = (base / "runtime.log").open("w")
 process = hostenv.ProcessGroup(["quickshell", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
 
@@ -321,7 +335,42 @@ def rss():
 
 
 try:
-    wait(lambda: ipc("notifications", "ping") == "ok" and not state()["busy"], "startup", 30)
+    # Delay the actual settings-read reply, including its disk revision.
+    wait(settings_started.exists, "settings reply held", 30)
+    assert ipc("notifications", "isDnd") == "off" and json.loads(ipc("notifications", "snoozes")) == {}
+    attempts = [
+        ("setDnd", "off"),
+        ("setDnd", "on"),
+        ("toggleDnd",),
+        ("snoozeAll", "15"),
+        ("unsnooze", "app:Chat"),
+        ("unsnooze", ""),
+    ]
+    results = [ipc("notifications", *attempt) for attempt in attempts]
+    assert all("error" in reply.lower() for reply in results), f"edits acknowledged before settings loaded: {results}"
+    assert ipc("notifications", "isDnd") == "off" and json.loads(ipc("notifications", "snoozes")) == {}
+    settings_gate.unlink()
+    wait(lambda: ipc("notifications", "isDnd") == "on", "hydrated saved DND")
+    assert json.loads(ipc("notifications", "snoozes")) == saved_snoozes
+    assert not json.loads(ipc("foamy.notifications", "preferences"))["settingsPersistenceError"]
+
+    # The next batch arrives before the first save returns its new revision.
+    settings_started.unlink()
+    settings_gate.touch()
+    assert ipc("notifications", "setDnd", "off") == "off"
+    wait(settings_started.exists, "first settings save held")
+    assert ipc("notifications", "unsnooze", "app:Chat") == "ok"
+    assert ipc("notifications", "snoozeAll", "15") == "ok"
+    next_snoozes = json.loads(ipc("notifications", "snoozes"))
+    assert set(next_snoozes) == {"*"}
+    settings_gate.unlink()
+    wait(
+        lambda: json.loads(settings.read_text()) == {"version": 5, "dnd": False, "snoozes": next_snoozes},
+        "both acknowledged saves reached disk",
+    )
+    print("PASS startup edits are refused while the settings reply waits; both acknowledged save batches reached disk")
+    assert ipc("notifications", "unsnooze", "") == "ok"
+    wait(lambda: not state()["busy"], "startup", 30)
     ipc("notifications", "setDnd", "on")
     send_buffer("Action retained through failed clear", alias="")
     wait(lambda: not state()["busy"] and state()["retainedActions"] == 1, "DND action retained")

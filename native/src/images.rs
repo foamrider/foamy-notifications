@@ -106,7 +106,7 @@ fn verified(file: &File, name: &[u8]) -> bool {
         .is_ok_and(|data| receipt(file, name, &data).is_ok_and(|proof| proof.as_bytes() == stored))
 }
 
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
     Ok(())
 }
@@ -114,11 +114,11 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 // The helper has no asynchronous I/O consumer. Ignore the lease-break signal
 // and inspect the lease on this descriptor before unlinking. Closing it
 // releases any waiting opener, including on the preservation path.
-fn exclusive_lease(file: &File) -> io::Result<()> {
+pub(crate) fn lease(file: &File, kind: libc::c_int) -> io::Result<()> {
     // SAFETY: SIG_IGN is a valid signal disposition, and fcntl takes an integer lock type.
     unsafe {
         if libc::signal(libc::SIGIO, libc::SIG_IGN) == libc::SIG_ERR
-            || libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) < 0
+            || libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, kind) < 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -135,7 +135,7 @@ pub fn remove_generated(path: &PyPath) -> Result<(), Error> {
     let meta = file.metadata()?;
     if !meta.is_file()
         || meta.nlink() != 1
-        || exclusive_lease(&file).is_err()
+        || lease(&file, libc::F_WRLCK).is_err()
         || !verified(&file, path.name())
     {
         return Ok(());
@@ -205,10 +205,10 @@ fn which(name: &str) -> bool {
 }
 
 /// A private scratch directory (`.foamy-image-…`, 0700), removed on drop.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new(parent: &Path) -> Result<Scratch, Error> {
+    pub(crate) fn new(parent: &Path) -> Result<Scratch, Error> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -376,7 +376,7 @@ pub fn normalize_image(source: &PyPath, key: &str, role: &str) -> Result<PyPath,
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     // Only publish images this filesystem lets us identify and clean up.
     mark_generated(&file, destination.name(), &normalized)?;
-    exclusive_lease(&file)?;
+    lease(&file, libc::F_WRLCK)?;
     file.sync_all()?;
     drop(file);
     match rename_new(&output, destination.path()) {

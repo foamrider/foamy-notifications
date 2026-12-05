@@ -367,7 +367,31 @@ can always be dismissed and is never written to history.
 `~/.local/state/foamy-notifications/`. On its first start this version moves its
 popups, history, images, DND and snoozes out of `~/.local/state/omarchy/notifications`
 (the older layout), once. Stock files (`live.json`, `history.json`, `quiet.json`) are
-never touched.
+never touched. Foamy imports settings from the old `omarchy/notifications.json` into
+a new `foamy-notifications/state.json`. Startup leaves an existing destination
+in place. DND and snooze changes update only the selected settings, including
+when the file is managed through a link. If the file was edited or replaced
+since loading, the service reports a save conflict. Reload the service to use
+the newer settings. An unrecognized destination keeps a pending legacy import
+available for retry after the destination is restored or moved aside.
+
+Settings saves require a filesystem that supports Linux file leases and
+no-replace renames. The helper keeps a private `.foamy-settings-…` recovery
+directory beside the resolved settings file. It refuses a save if the new inode
+would change the owner, group or permission bits, or if either inode carries
+extended attributes such as a POSIX ACL. The existing file keeps its metadata.
+
+Linux cannot condition an atomic replacement on the identity of the old inode.
+Between moving that inode to recovery and publishing the prepared file, a
+direct reader can briefly see a missing file. Foamy serializes its own reads,
+saves and migration. After an interrupted save it restores the original if
+the target is missing. If a newer document is already there, it keeps the
+older copy under `preserved-…` in the recovery directory.
+
+Until the initial settings read finishes, DND and snooze changes return
+`error: Notification settings are loading. Try again.` and can be retried.
+If that read fails, these controls work for the current session and Center
+continues to show the persistence warning.
 
 The center's More options menu offers global snooze and resume. CLI equivalents:
 
@@ -396,6 +420,12 @@ then calls `foamy.notification-center.store handled` and `peerChanged`
 `approvals` when the always-allowed commands change). The
 foamy-kit `FoamyPeerIpc` answers in-process on 4.5 and falls back
 to `omarchy-shell`. Shared files are listed in `tests/shared-files.sha256`.
+
+The `preferences` reply includes `settingsPersistenceError` for DND and timed
+snoozes. An empty string means there is no known settings persistence error.
+A failure returns a fixed recovery message and triggers
+`peerChanged("preferences")`. Later edits keep the error available until
+Foamy reads valid settings on reload or successfully saves an edit.
 
 `storeInfo` has `"commandApproval": true`: this Foamy runs a sender's command
 only after the user approved it in Foamy's own prompt, and its click and button

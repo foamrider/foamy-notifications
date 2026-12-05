@@ -543,12 +543,46 @@ fn legacy_settings(path: &PyPath) -> Result<Option<Value>, Error> {
     pyjson::loads_text(&raw).map(Some).map_err(Error::Value)
 }
 
+/// The combined document changed from one history list to two, then to
+/// settings alone. Import only recognized layouts, leaving the source intact.
+fn import_settings(legacy: &Value) -> Result<Value, Error> {
+    let invalid = || Error::Value("Invalid legacy notification settings".into());
+    let object = legacy.as_object().ok_or_else(invalid)?;
+    let dnd = legacy.get("dnd").and_then(Value::as_bool);
+    let snoozes = legacy.get("snoozes").filter(|s| s.is_object());
+    let recognized = match legacy.get("version") {
+        None => dnd.is_some() && object.len() == 1 + usize::from(snoozes.is_some()),
+        Some(version) => match version.as_u64() {
+            Some(1) => {
+                legacy["entries"].is_array() && object.len() == 2 + usize::from(dnd.is_some())
+            }
+            Some(2) => {
+                dnd.is_some()
+                    && legacy["pending"].is_array()
+                    && legacy["past"].is_array()
+                    && object.len() == 4
+            }
+            Some(3) => dnd.is_some() && object.len() == 2,
+            Some(4 | 5) => dnd.is_some() && snoozes.is_some() && object.len() == 3,
+            _ => false,
+        },
+    };
+    if !recognized {
+        return Err(invalid());
+    }
+    Ok(
+        json!({"version": 5, "dnd": dnd.unwrap_or(false), "snoozes": snoozes.cloned().unwrap_or_else(|| json!({}))}),
+    )
+}
+
 /// One-time move of the 4.0 layout Foamy used under omarchy/notifications.
 /// Only Foamy's per-file names move; stock files stay.
 pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Error> {
     private_dirs()?;
     let base = paths::base()?;
     let state = base.join("state.json");
+    let settings_lock = crate::settings::lock()?;
+    crate::settings::recover()?;
     let migrated = settings_entry_exists(&base.join(MARKER))?;
     let state_home = paths::state_home()?;
     let old = state_home.join("omarchy").join("notifications");
@@ -557,31 +591,38 @@ pub fn migrate(_data: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), Erro
         let mut carried = json!({"version": 5, "dnd": false, "snoozes": {}});
         if !migrated {
             match legacy_settings(&state_home.join("omarchy").join("notifications.json"))? {
-                Some(Value::Object(legacy)) => {
-                    carried["dnd"] = json!(legacy.get("dnd") == Some(&json!(true)));
-                    if let Some(snoozes) = legacy.get("snoozes").filter(|s| s.is_object()) {
-                        carried["snoozes"] = snoozes.clone();
-                    }
-                }
+                Some(legacy) => carried = import_settings(&legacy)?,
                 None => {
                     if let Some(quiet) = legacy_settings(&old.join("quiet.json"))? {
-                        let quiet = quiet.as_object().ok_or_else(|| {
+                        let dnd = quiet.get("dnd").and_then(Value::as_bool).ok_or_else(|| {
                             Error::Value("Invalid legacy notification settings".into())
                         })?;
-                        carried["dnd"] = json!(quiet.get("dnd") == Some(&json!(true)));
+                        carried["dnd"] = json!(dnd);
                     }
                 }
-                Some(_) => return Err(Error::Value("Invalid legacy notification settings".into())),
             }
         }
         let mut text = pyjson::dumps_indent(&carried, 2).into_bytes();
         text.push(b'\n');
+        if text.len() > crate::settings::LIMIT {
+            return Err(Error::Value("Notification settings exceed 256 KiB".into()));
+        }
         if !publish_new(&state, &text)? && !settings_entry_exists(&state)? {
             return Err(Error::Value(
                 "Notification settings changed during migration".into(),
             ));
         }
     }
+    if !migrated
+        && !crate::settings::recognized()?
+        && (settings_entry_exists(&state_home.join("omarchy").join("notifications.json"))?
+            || settings_entry_exists(&old.join("quiet.json"))?)
+    {
+        return Err(Error::Value(
+            "Restore notification settings to retry migration".into(),
+        ));
+    }
+    std::mem::drop(settings_lock);
     if migrated {
         out.extend_from_slice(&line(&json!({"migrated": false})));
         return Ok(());
