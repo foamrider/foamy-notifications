@@ -152,8 +152,9 @@ Item {
       }
   }
 
-  function durationFor(urgency, expireTimeout) {
-    return Preferences.duration(preferences, urgency, expireTimeout)
+  // A row's display time: its urgency, the sender's request and the sticky hint.
+  function durationFor(row) {
+    return Preferences.duration(preferences, row.urgency, row.expireTimeout, row.sticky === true)
   }
 
   FileView {
@@ -1055,7 +1056,7 @@ Item {
         var roles = NotificationLogic.popupRoles()
         for (var r = 0; r < roles.length; r++)
           popupModel.setProperty(i, roles[r], snapshot[roles[r]])
-        service.restartLifetime(key, service.durationFor(snapshot.urgency, snapshot.expireTimeout))
+        service.restartLifetime(key, service.durationFor(snapshot))
         if (!service.busyKeys[key])
           service.persistPopupFile(snapshot)
         service.scheduleRebuild()
@@ -1346,7 +1347,7 @@ Item {
       // The file name is the timestamp and id this popup was persisted under,
       // so the rewrite lands on the same file: a restart restores the version
       // last shown, and so does the copy that ends up in history.
-      restartLifetime(NotificationLogic.imageStem(updated), durationFor(updated.urgency, updated.expireTimeout))
+      restartLifetime(NotificationLogic.imageStem(updated), durationFor(updated))
       persistPopupFile(updated)
       scheduleRebuild()
       return
@@ -2586,6 +2587,7 @@ Item {
         execArgv: row.execArgv || "",
         execActions: row.execActions || "",
         urgency: row.urgency,
+        sticky: row.sticky === true,
         timestamp: row.timestamp
       })
     }
@@ -2640,7 +2642,7 @@ Item {
       // A card that waited in the overflow queue has not shown, so its
       // display clock has not started: only the age limit applies to it.
       var queued = entry.queued === true
-      var duration = durationFor(entry.urgency, entry.expireTimeout)
+      var duration = durationFor(entry)
       if ((!queued && NotificationLogic.popupExpired(entry, duration, now)) || now - entry.timestamp > preferences.restoreMaxAgeSec * 1000 || live.length >= restoreLimit) {
         // It would have expired on screen had the shell kept running, so it
         // gets archived exactly like an expiry that happened while it did.
@@ -3244,7 +3246,7 @@ Item {
     for (var v = 0; v < plan.visible.length; v++) {
       var shown = plan.visible[v]
       shown.favicon = preferences.useBrowserFavicons ? browserIcons.source(shown) : ""
-      var duration = durationFor(shown.urgency, shown.expireTimeout)
+      var duration = durationFor(shown)
       for (var k = 0; k < shown.keys.length; k++) {
         var key = shown.keys[k]
         nextShown[key] = true
@@ -3433,7 +3435,7 @@ Item {
   // runs per frame only while the timeout line is drawn and motion is allowed;
   // otherwise a 200 ms tick is enough for expiry.
   readonly property bool anyTimed: displayGroups.some(function (group) {
-    return service.durationFor(group.urgency, group.expireTimeout) > 0
+    return service.durationFor(group) > 0
   })
   readonly property bool smoothClock: anyTimed && preferences.showTimeoutIndicator && !FoamyMotion.reduceMotion
   FrameAnimation {
@@ -3465,7 +3467,7 @@ Item {
       })
       if (hovered || busyKeys[group.key] || approvalHolds(group))
         continue
-      if (durationFor(group.urgency, group.expireTimeout) <= 0)
+      if (durationFor(group) <= 0)
         continue
       for (var j = 0; j < group.keys.length; j++) {
         var key = group.keys[j]
@@ -4175,7 +4177,7 @@ Item {
           image: service.popupImageFor(modelData, "image")
           compact: service.preferences.compact
           showTimeoutIndicator: service.preferences.showTimeoutIndicator
-          timeoutMs: service.durationFor(modelData.urgency, modelData.expireTimeout)
+          timeoutMs: service.durationFor(modelData)
           remainingMs: showTimeoutIndicator ? service.remainingFor(modelData) : 0
           showImages: service.preferences.showImages
           imageSize: service.preferences.imageSize

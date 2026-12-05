@@ -32,6 +32,18 @@ test('offers detect codes and meeting links without mistaking origins or build n
  const nonMeetingAnchor=features.offers({app:'Mail',summary:'Review',body:'<a href="https://example.com/pr/1">Open</a>'})
  assert.equal(nonMeetingAnchor.link,'https://example.com/pr/1');assert.equal(nonMeetingAnchor.meeting,false)
 })
+test('a code that straddles the edge of its keyword context is read whole, for copy and redaction',()=>{
+ // The code starts one character before the context after "code" ends (72
+ // characters on): cut there, it read as "4" and offered nothing.
+ const late={app:'Mail',summary:'Account',body:'Your sign-in code is below. Enter it on the device that asked, within 10 short minutes: 482913'}
+ const offered=features.offers(late)
+ assert.equal(offered.code,'482913');assert.equal(offered.codes,'482913')
+ const saved=features.redact(late)
+ assert.equal(saved.body,'Code hidden from history');assert.doesNotMatch(JSON.stringify(saved),/482913/)
+ // An order number that starts before the context (24 characters before the
+ // keyword) is not a code: cut there, its tail "91374" was offered for copy.
+ assert.equal(features.offers({app:'Shop',summary:'Shop',body:'Order 48291374 has shipped; your verification code follows'}).codes,'')
+})
 test('redaction keeps identity but removes secrets from every persisted string and image hint',()=>{
  const row={timestamp:123,originalId:2,app:'482913',appIcon:'/tmp/482913.png',summary:'Your verification code',body:'482913',execArgv:'["open","482913"]',image:'/tmp/482913.png',actionsJson:'[]'}
  const saved=features.redact(row)

@@ -105,6 +105,13 @@ continue to work (see "Omarchy 4.5" below).
   cannot keep a later one waiting for longer than that. A small
   "+N waiting" note under the stack counts the queue. Details, and how the
   queue survives a restart: [overflow queue](CONFIGURATION.md#overflow-queue).
+- As in stock Omarchy 4.6, a notification with the `omarchy-sticky` hint
+  (`omarchy-notification-send --sticky`, or `-h boolean:omarchy-sticky:true`
+  or `-h int:omarchy-sticky:1`) never expires: it stays until you dismiss it,
+  also after a restart and when an update keeps the hint. An update that drops
+  the hint starts the normal timeout. Do Not Disturb and snoozes still send it
+  to history, and it takes a normal card's place in the overflow queue, so
+  cards waiting behind sticky ones still go to history after `maxWaitSec`.
 - As in stock Omarchy 4.5, new notifications, critical alerts too, wait while
   the pointer is over the stack, so nothing moves under it. They show on top
   when the pointer leaves, or after 30 seconds at most:

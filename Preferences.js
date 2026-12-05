@@ -45,7 +45,10 @@ function parse(raw) {
     return { settings: settings, error: "" }
   } catch(e) { return { settings: null, error: String(e) } }
 }
-function duration(settings, urgency, requested) {
+// omarchy-notification-send --sticky (the omarchy-sticky hint): a card that
+// waits, like a critical one with criticalTimeoutSec 0, until it is dismissed.
+function duration(settings, urgency, requested, sticky) {
+  if (sticky === true) return 0
   var seconds = urgency === 2 ? settings.criticalTimeoutSec : urgency === 0 ? settings.lowTimeoutSec : settings.normalTimeoutSec
   if (urgency === 2) return seconds * 1000
   // Preserve sender-requested reading time within a bounded maximum.
@@ -54,7 +57,8 @@ function duration(settings, urgency, requested) {
 function groupKey(row) {
   // Different click targets must never merge, even if their visible text matches.
   // execActions too: --action buttons with different targets are different click targets.
-  return JSON.stringify([row.app,row.desktopEntry,row.summary,row.body,row.appIcon,row.image,row.urgency,row.execArgv,row.execActions || "",row.actionsJson])
+  // sticky too: a group shares one lifetime, so a card that waits never merges with one that expires.
+  return JSON.stringify([row.app,row.desktopEntry,row.summary,row.body,row.appIcon,row.image,row.urgency,row.sticky === true,row.execArgv,row.execActions || "",row.actionsJson])
 }
 function groups(rows, enabled, browserGrouping, browserIdentity) {
   browserIdentity = browserIdentity || (typeof require === "function" ? require("./BrowserIdentity.js") : null)

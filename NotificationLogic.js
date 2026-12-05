@@ -141,6 +141,17 @@ function utf8Bytes(text) {
   return bytes
 }
 
+// Stock 4.6 reads the hint as boolean true or the integer 1 (`-h int:omarchy-sticky:1`);
+// anything else, a string "true" too, is not sticky.
+function stickyFromHints(hints) {
+  try {
+    var value = hints ? hints["omarchy-sticky"] : undefined
+    return value === true || value === 1
+  } catch (e) {
+    return false
+  }
+}
+
 function glyphFromHints(hints) {
   return limitedString(stringHint(hints, "omarchy-glyph"), 64)
 }
@@ -430,6 +441,7 @@ function snapshotOf(notification, timestamp) {
     body: String(n.body || "").slice(0, 16384),
     desktopEntry: limitedString(n.desktopEntry, 512),
     transient: !!n.transient,
+    sticky: stickyFromHints(n.hints),
     actionsJson: JSON.stringify(actionRows(n)),
     image: popupImage(n),
     glyph: glyphFromHints(n.hints),
@@ -443,7 +455,7 @@ function snapshotOf(notification, timestamp) {
 
 // Everything the popup card draws, and therefore everything an in-place
 // update has to write through to the row and its file.
-var POPUP_ROLES = ["desktopEntry", "transient", "actionsJson", "app", "appIcon", "summary", "body", "image", "glyph", "execArgv", "execActions", "urgency", "expireTimeout"]
+var POPUP_ROLES = ["desktopEntry", "transient", "sticky", "actionsJson", "app", "appIcon", "summary", "body", "image", "glyph", "execArgv", "execActions", "urgency", "expireTimeout"]
 
 function popupRoles() {
   return POPUP_ROLES
@@ -491,6 +503,8 @@ function historyEntry(value, normalUrgency) {
     body: e.body || "",
     desktopEntry: String(e.desktopEntry || ""),
     transient: !!e.transient,
+    // A file holds only what was written; anything but true is not sticky.
+    sticky: e.sticky === true,
     actionsJson: "[]",
     image: e.image || "",
     glyph: e.glyph || "",

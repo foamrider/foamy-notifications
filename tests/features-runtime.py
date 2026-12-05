@@ -158,7 +158,13 @@ try:
     wait(lambda: (runtime / "pipewire-0").exists())
     proc = start()
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
-    send("Chat", "Verification code", "Use code 482913")
+    # The code starts just before the end of the context after "code": it is
+    # still read whole, offered and kept off the disk.
+    send(
+        "Chat",
+        "Account",
+        "Your sign-in code is below. Enter it on the device that asked, within 10 short minutes: 482913",
+    )
     wait(lambda: state()["popups"] == 1 and not state()["busy"])
     assert not any("482913" in p.read_text() for p in files()), "code leaked to persisted state"
     # A code the card does not offer is never copied; the offered one is, and
