@@ -42,12 +42,14 @@ function windows(t) {
 
 // Matched over the whole text, so a code is read to its real edges, never cut
 // at a window's; it counts only when it starts inside one.
-function harvest(t, spans, re, seen, out, keep) {
+function harvest(t, spans, re, seen, out, overlap, keep) {
   var m
   re.lastIndex = 0
   while ((m = re.exec(t)) !== null) {
     var at = m.index + m[0].length - m[1].length
-    if (!spans.some(function (s) { return at >= s[0] && at < s[1] })) continue
+    // An offered code must start in context. A stored code must be hidden
+    // even when only its trailing digits fall inside that context.
+    if (!spans.some(function (s) { return at < s[1] && (overlap ? at + m[1].length > s[0] : at >= s[0]) })) continue
     var value = keep(m[1])
     if (!value || seen[value]) continue
     seen[value] = true
@@ -55,13 +57,13 @@ function harvest(t, spans, re, seen, out, keep) {
   }
 }
 
-function codes(text) {
+function codes(text, overlap) {
   var t = Security.bounded(text, Security.MAX_BODY)
   var spans = windows(t)
   if (!spans.length) return []
 
   var out = [], seen = {}
-  harvest(t, spans, CODE_SHAPE, seen, out, function (raw) {
+  harvest(t, spans, CODE_SHAPE, seen, out, overlap, function (raw) {
     var value = raw.replace(/^[A-Za-z]-/, "").replace(/[\s-]/g, "")
     if (value.length < 4 || value.length > 8) return ""
     if (/^(19|20)\d\d$/.test(value)) return ""      // a year
@@ -69,7 +71,7 @@ function codes(text) {
   })
   if (out.length) return out.slice(0, Security.MAX_CODES)
 
-  harvest(t, spans, CODE_ALNUM, seen, out, function (raw) {
+  harvest(t, spans, CODE_ALNUM, seen, out, overlap, function (raw) {
     // Needs both a digit and a letter, or it is a word in caps.
     return (/\d/.test(raw) && /[A-Z]/.test(raw)) ? raw : ""
   })

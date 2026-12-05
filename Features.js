@@ -31,10 +31,10 @@ function offers(row) {
   return found
 }
 function redact(row) {
-  var codes = Detect.codes(plain(String(row.summary || "") + " " + String(row.body || "")))
+  var codes = Detect.codes(plain(String(row.summary || "") + " " + String(row.body || "")), true)
   var out = Object.assign({}, row)
   // The origin can push a code outside its keyword window in the stored body.
-  if (!codes.length && !Detect.codes(plain(row.summary) + "\n" + plain(messageBody(row))).length) return out
+  if (!codes.length && !Detect.codes(plain(row.summary) + "\n" + plain(messageBody(row)), true).length) return out
   // Metadata and image/command paths can repeat the secret: save a placeholder only.
   for (var key in out) if (typeof out[key] === "string") out[key] = ""
   out.summary = "Verification code"

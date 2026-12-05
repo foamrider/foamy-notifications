@@ -1367,7 +1367,7 @@ Item {
   // started; the rebuild clears its lifetime again.
   function restartLifetime(key, duration) {
     lifetimes[key] = duration
-    if (!shownDeadlines[key])
+    if (!shownKeys[key] && !shownDeadlines[key])
       return
     if (duration > 0)
       shownDeadlines[key] = Date.now() + duration

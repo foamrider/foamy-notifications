@@ -81,6 +81,10 @@ lost for lack of room:
   limit of 3, one normal notification followed by three critical alerts
   shows the normal one and the two newest criticals; the first critical
   waits and shows when a slot frees.
+- **Sticky notifications.** The `omarchy-sticky` hint removes the popup
+  timeout. Urgency still decides queue order. A normal sticky card occupies
+  its slot until dismissal, and normal cards waiting behind it move to
+  history after `maxWaitSec`. Restart also applies `restoreMaxAgeSec`.
 - **Rotation.** Among critical alerts the newest win: when the critical
   alerts' slots are full, a newer critical rotates the oldest one back into
   the queue (not to history), and it shows again when a slot frees. So

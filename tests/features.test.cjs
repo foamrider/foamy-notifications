@@ -44,6 +44,11 @@ test('a code that straddles the edge of its keyword context is read whole, for c
  // keyword) is not a code: cut there, its tail "91374" was offered for copy.
  assert.equal(features.offers({app:'Shop',summary:'Shop',body:'Order 48291374 has shipped; your verification code follows'}).codes,'')
 })
+test('a code crossing the left edge is hidden in storage without offering its suffix',()=>{
+ const row={app:'Mail',summary:'Account',body:'48291374 is what you type. Code expires soon'}
+ assert.equal(features.offers(row).code,'')
+ assert.doesNotMatch(JSON.stringify(features.redact(row)),/48291374/)
+})
 test('a browser origin cannot move an offered verification code outside redaction',()=>{
  const row={app:'Chromium',summary:'Your verification code',body:'https://accounts.example.org\nEnter these digits on the device you used to sign in within a minute: 482913'}
  assert.equal(features.offers(row).code,'482913')

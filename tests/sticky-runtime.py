@@ -196,6 +196,10 @@ try:
 
     # An update that drops the hint starts the card's clock; one that adds it stops it.
     send("Tests passed again", replaces=number)
+    wait(
+        lambda: files("popups").get("Tests passed again", {}).get("deadline", 0) > 0,
+        "dropping sticky persists the new expiry for restart",
+    )
     wait(lambda: expired("Tests passed again"), "an update without the hint expires")
     assert files("history")["Tests passed again"]["sticky"] is False
     timed = send("Deploy started")
