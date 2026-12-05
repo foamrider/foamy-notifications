@@ -28,6 +28,14 @@ runtime.mkdir(mode=0o700)
 for name in ["Commons", "Ui"]:
     (app / name).symlink_to(hostenv.root() / "shell" / name, target_is_directory=True)
 shutil.copytree(source, app / "plugin", ignore=shutil.ignore_patterns(".git", "__pycache__"))
+# Hold the new Loader before migration/read while its IPC interface is available.
+worker = app / "plugin/bin" / os.uname().machine / "foamy-notifications-helper"
+worker.rename(worker.with_suffix(".real"))
+worker.write_text(
+    '#!/bin/sh\nif [ "$1" = serve ]; then while [ -f "$HOME/hold-read" ]; do sleep 0.02; done; fi\n'
+    'exec "$0.real" "$@"\n'
+)
+worker.chmod(0o755)
 service = (source / "Service.qml").read_text()
 (app / "plugin/Service.qml").write_text(service[: service.index("  Variants {")] + "}\n")
 (app / "shell.qml").write_text("""import QtQuick
@@ -77,13 +85,31 @@ ShellRoot {
   function settled(): bool { return !settle.running }
   function lastError(): string { return notifications.lastError }
 
+  property var observedWriter: null
   property var normalCommand: null
   function allowWriterLaunch(allow: bool): void {
    var writer = notifications.settingsWriter
    if (!allow) normalCommand = writer.proc.command
    writer.proc.command = allow ? normalCommand : [Quickshell.env("HOME") + "/unavailable-wrapper"]
   }
-  function writerBusy(): bool { return notifications.settingsWriter.busy }
+  function overflowSnoozes(): string {
+   // At least 257 distinct sources in one pending batch: more than the writer accepts.
+   // Clear first: at most 128 sources can be snoozed at once.
+   var replies = [notifications.resumeSnoozes("")]
+   for (var round = 0; round < 3; round++) {
+    for (var i = 0; i < (round < 2 ? 128 : 1); i++) replies.push(notifications.snoozeSource("app:Overflow" + round + "-" + i, 15))
+    replies.push(notifications.resumeSnoozes(""))
+   }
+   return replies.every(function(reply) { return reply === "ok" }) ? "ok" : JSON.stringify(replies)
+  }
+  function holdWriter(hold: bool): void {
+   // The real helper runs after the test removes the gate file; the writer is shared across reloads.
+   var writer = notifications.settingsWriter
+   observedWriter = writer
+   if (hold) normalCommand = writer.proc.command
+   writer.proc.command = hold ? [Quickshell.env("HOME") + "/hold-writer"].concat(normalCommand) : normalCommand
+  }
+  function writerBusy(): bool { return (observedWriter || notifications.settingsWriter).busy }
   function writerRunning(): bool { return notifications.settingsWriter.proc.running }
   function writes(): int { return fakeShell.writes }
   // omarchy-shell calls the service's peer IPC still has in flight (its "running" count).
@@ -128,6 +154,12 @@ for key in ["DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"]:
 testhost.make(base, app, env, session_bus=os.environ["DBUS_SESSION_BUS_ADDRESS"])
 log = (base / "runtime.log").open("w")
 proc = None
+
+
+gate = base / "writer-gate"
+hold_writer = home / "hold-writer"
+hold_writer.write_text(f'#!/bin/bash\nwhile [[ -e "{gate}" ]]; do sleep 0.05; done\nexec "$@"\n')
+hold_writer.chmod(0o755)
 
 
 def ipc(target, *args):
@@ -317,6 +349,85 @@ try:
         lambda: center_pokes() > pokes and preferences()["settingsPersistenceError"] == "",
         label="Center heard recovery",
     )
+    loading = "error: Notification settings are loading. Try again."
+    # A writer can fail while no Loader exists, or while its successor is loading.
+    for replacement_active in (False, True):
+        gate.touch()
+        ipc("preferences-test", "holdWriter", "true")
+        assert ipc("notifications", "setDnd", "on") == "on"
+        wait(lambda: ipc("preferences-test", "writerRunning") == "true", label="held save before unload")
+        ipc("preferences-test", "enableService", "false")
+        hold_read = home / "hold-read"
+        hold_read.touch()
+        newer.write_bytes(newer.read_bytes() + b" ")
+        if replacement_active:
+            ipc("preferences-test", "enableService", "true")
+            wait(lambda: ipc("notifications", "ping") == "ok")
+        gate.unlink()
+        wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="detached save finished")
+        if not replacement_active:
+            ipc("preferences-test", "enableService", "true")
+            wait(lambda: ipc("notifications", "ping") == "ok")
+        assert preferences()["settingsPersistenceError"] == failure, "detached save failure went unreported"
+        assert ipc("notifications", "setDnd", "on") == loading
+        hold_read.unlink()
+        wait(
+            lambda: ipc("preferences-test", "storeReady") == "true" and not preferences()["settingsPersistenceError"],
+            label="valid read recovered after detached save failure",
+        )
+        assert ipc("notifications", "dndState") == "off"
+        ipc("preferences-test", "holdWriter", "false")
+    # A save still running when the service reloads belongs to the edit: the next
+    # service refuses edits until it has read the state that save wrote.
+    gate.touch()
+    ipc("preferences-test", "holdWriter", "true")
+    assert ipc("notifications", "setDnd", "on") == "on"
+    wait(lambda: ipc("preferences-test", "writerRunning") == "true", label="save in flight before reload")
+    ipc("preferences-test", "enableService", "false")
+    enable_service()
+    assert ipc("notifications", "setDnd", "off") == loading, "accepted an edit before the earlier save settled"
+    gate.unlink()
+    wait(lambda: ipc("notifications", "dndState") == "on", label="read the save that finished after reload")
+    assert json.loads(newer.read_text())["dnd"] is True and preferences()["settingsPersistenceError"] == ""
+    # A refusal while an earlier save runs makes later edits session-only. The
+    # earlier save's success must not hide that warning or re-enable saving.
+    gate.touch()
+    assert ipc("notifications", "setDnd", "off") == "off"
+    wait(lambda: ipc("preferences-test", "writerRunning") == "true", label="earlier save in flight")
+    assert ipc("preferences-test", "overflowSnoozes") == "ok"
+    wait(
+        lambda: "Could not save notification settings" in ipc("preferences-test", "lastError"),
+        label="reported the refused batch",
+    )
+    gate.unlink()
+    wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="earlier save finished")
+    assert json.loads(newer.read_text()) == updated, "the earlier save did not land or the refused batch did"
+    assert preferences()["settingsPersistenceError"] == failure, "an earlier save's success hid a newer refusal"
+    assert ipc("notifications", "setDnd", "on") == "on"
+    ipc("preferences-test", "beginSettle")
+    wait(lambda: ipc("preferences-test", "settled") == "true")
+    assert ipc("preferences-test", "writerBusy") == "false" and json.loads(newer.read_text()) == updated, (
+        "a session-only edit was saved"
+    )
+    ipc("preferences-test", "holdWriter", "false")
+    saved = newer.read_bytes()
+    for valid in (False, True):
+        ipc("preferences-test", "enableService", "false")
+        newer.write_bytes(saved if valid else b"unrecognized settings")
+        hold_read = home / "hold-read"
+        hold_read.touch()
+        ipc("preferences-test", "enableService", "true")
+        wait(lambda: ipc("notifications", "ping") == "ok")
+        assert ipc("notifications", "setDnd", "off") == loading
+        assert preferences()["settingsPersistenceError"] == failure, "reload hid the warning before reading settings"
+        hold_read.unlink()
+        wait(lambda: ipc("preferences-test", "storeReady") == "true")
+        if valid:
+            wait(lambda: preferences()["settingsPersistenceError"] == "", label="confirmed recovery")
+        else:
+            wait(lambda: ipc("preferences-test", "lastError") == "Could not read notification settings")
+            assert preferences()["settingsPersistenceError"] == failure, "failed reload cleared the warning"
+    assert ipc("notifications", "dndState") == "off"
     wait(lambda: preferences()["settings"]["normalTimeoutSec"] == 8)
     assert preferences()["settings"]["compact"] is True, "read the XDG_CONFIG_HOME decoy"
     # The full raw entry is written: unknown keys stay, defaults are not filled in.
@@ -377,7 +488,7 @@ try:
     ipc("preferences-test", "detach")
     assert save("showImages", False) == "Omarchy cannot save plugin settings"
     print(
-        "PASS center preferences save the full raw entry through shell.updateEntryInline; unchanged, refused, missing, disabled, duplicate and detached saves; the center hears a refused save"
+        "PASS DND and snooze settings wait for a save from an earlier Loader and stay session-only after a refusal an earlier save completes behind; center preferences save the full raw entry through shell.updateEntryInline; unchanged, refused, missing, disabled, duplicate and detached saves; the center hears a refused save"
     )
 finally:
     if proc:
