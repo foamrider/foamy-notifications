@@ -4080,9 +4080,7 @@ Item {
           }
         }
       }
-      // Sees every pointer press, release and move in this window and takes
-      // none of them (notePointer). A PointHandler only watches; a TapHandler
-      // here would take the click from the card under it.
+      // Observe presses and releases above the cards without taking their clicks.
       Item {
         anchors.fill: parent
         z: 1000
@@ -4093,12 +4091,14 @@ Item {
           onPointChanged: if (active)
             service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
         }
-        HoverHandler {
-          onPointChanged: if (hovered)
-            service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
-          onHoveredChanged: if (!hovered)
-            service.pointerLeft(popupWindow.screenName)
-        }
+      }
+      // Observe motion on the cards' ancestor so their own hover controls receive it too.
+      HoverHandler {
+        parent: popupWindow.contentItem
+        onPointChanged: if (hovered)
+          service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
+        onHoveredChanged: if (!hovered)
+          service.pointerLeft(popupWindow.screenName)
       }
       NotificationStack {
         id: popupColumn

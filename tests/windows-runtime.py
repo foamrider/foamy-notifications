@@ -152,6 +152,13 @@ ShellRoot {
    var at = item.mapToItem(null, 0, 0)
    return { x: at.x, y: at.y, width: item.width, height: item.height }
   }
+  function buttonFill(screen: string, summary: string, name: string, pointAt: bool): string {
+   var card = titled(outputWindow(screen).contentItem, summary)
+   while (card && card.cardClicked === undefined) card = card.parent
+   var button = find(card, name)
+   if (pointAt) input.mouseMove(button, button.width / 2, button.height / 2)
+   return String(button.background.color)
+  }
   // The card button labelled `label` on the card `summary` of output `screen`, in its window.
   function cardAction(screen: string, summary: string, label: string): string {
    var title = titled(outputWindow(screen).contentItem, summary)
@@ -467,6 +474,13 @@ try:
     ]
     send_command("Run this command?", None, lookalike)
     wait_for(lambda: shows(1, 0), "the lookalike card shows")
+    for name in ("dismissButton", "notificationSnooze", "notificationAction"):
+        move("TEST-1", 1, 1)
+        idle = ipc("windows-test", "buttonFill", "TEST-1", "Run this command?", name, "false")
+        hovered = ipc("windows-test", "buttonFill", "TEST-1", "Run this command?", name, "true")
+        assert idle != hovered, f"{name} has no visible hover fill ({idle})"
+        move("TEST-1", 1, 1)
+        assert ipc("windows-test", "buttonFill", "TEST-1", "Run this command?", name, "false") == idle
     for count, filler in enumerate(("Filler one", "Filler two"), 2):
         send(filler)
         wait_for(lambda count=count: shows(count, 0), filler + " shows")

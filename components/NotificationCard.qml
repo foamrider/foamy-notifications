@@ -227,6 +227,7 @@ Rectangle {
         }
         Controls.AbstractButton {
           id: snoozeButton
+          hoverEnabled: true
           objectName: "notificationSnooze"
           visible: root.snoozeAvailable
           // Reserve the slot so revealing the control does not move the timestamp.
@@ -260,6 +261,7 @@ Rectangle {
         }
         Controls.AbstractButton {
           id: moreButton
+          hoverEnabled: true
           objectName: "moreActionsButton"
           visible: root.overflowActions.length > 0
           Layout.preferredWidth: Style.space(24)
@@ -282,6 +284,7 @@ Rectangle {
         }
         Controls.AbstractButton {
           id: closeButton
+          hoverEnabled: true
           objectName: "dismissButton"
           Layout.preferredWidth: Style.space(24)
           Layout.preferredHeight: Style.space(24)
@@ -566,6 +569,7 @@ Rectangle {
 
   component FeatureButton: Controls.AbstractButton {
     id: featureButton
+    hoverEnabled: true
     implicitWidth: featureLabel.implicitWidth + Style.space(16)
     implicitHeight: featureLabel.implicitHeight + Style.space(8)
     enabled: !root.busy
@@ -591,6 +595,7 @@ Rectangle {
 
   component ActionButton: Controls.AbstractButton {
     id: actionButton
+    hoverEnabled: true
     required property var actionData
     implicitWidth: label.implicitWidth + Style.space(16)
     implicitHeight: label.implicitHeight + Style.space(8)
