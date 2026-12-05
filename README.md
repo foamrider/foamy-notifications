@@ -107,8 +107,8 @@ continue to work (see "Omarchy 4.5" below).
   queue survives a restart: [overflow queue](CONFIGURATION.md#overflow-queue).
 - As in stock Omarchy 4.6, a notification with the `omarchy-sticky` hint
   (`omarchy-notification-send --sticky`, or `-h boolean:omarchy-sticky:true`
-  or `-h int:omarchy-sticky:1`) never expires: it stays until you dismiss it,
-  also after a restart and when an update keeps the hint. An update that drops
+  or `-h int:omarchy-sticky:1`) has no popup timeout. Updates keep it on screen while the hint is set.
+  A restart restores it within the configured `restoreMaxAgeSec` limit. An update that drops
   the hint starts the normal timeout. Do Not Disturb and snoozes still send it
   to history, and it takes a normal card's place in the overflow queue, so
   cards waiting behind sticky ones still go to history after `maxWaitSec`.

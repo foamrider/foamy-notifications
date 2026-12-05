@@ -189,6 +189,18 @@ try:
     wait(lambda: state()["popups"] == 1 and not state()["busy"])
     ipc("notifications", "dismissAll")
     wait(lambda: state()["popups"] == 0 and not state()["busy"])
+    send(
+        "Chromium",
+        "Your verification code",
+        "https://accounts.example.org\nEnter these digits on the device you used to sign in within a minute: 760831",
+    )
+    wait(lambda: state()["popups"] == 1 and not state()["busy"])
+    ipc("feature-test", "offer", "code", "760831")
+    wait(lambda: "copy 760831" in clipboard.read_text().splitlines(), label="browser code offered")
+    assert not any("760831" in p.read_text() for p in files()), "browser code leaked to popup storage"
+    ipc("notifications", "dismissAll")
+    wait(lambda: state()["popups"] == 0 and not state()["busy"])
+    assert not any("760831" in p.read_text() for p in files()), "browser code leaked to history"
     # Do not disturb and the snooze are saved and come back after a restart.
     ipc("notifications", "setDnd", "on")
     saved = home / ".local/state/foamy-notifications/state.json"

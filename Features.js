@@ -12,10 +12,14 @@ function plain(text) {
     return {amp:"&",lt:"<",gt:">",quot:'"',apos:"'",nbsp:" "}[n]
   }).replace(/<[^>]*>/g, " ")
 }
-function offers(row) {
+function messageBody(row) {
   var body = String(row.body || "")
   // A browser's leading origin identifies the sender, not an offered destination.
   if (BrowserIdentity.hostname(row)) body = body.replace(/^\s*<a\b[^>]*>[^<]*<\/a>\s*(?:<br\s*\/?>)?/i, "").replace(/^\s*(?:https?:\/\/[^\s<]+|[a-z0-9.-]+)\s*\n/i, "")
+  return body
+}
+function offers(row) {
+  var body = messageBody(row)
   var found = Detect.scan(plain(row.summary), plain(body))
   if (!found.link) {
     var anchor = /<a\b[^>]*href=["']([^"']+)["']/i.exec(body)
@@ -29,7 +33,8 @@ function offers(row) {
 function redact(row) {
   var codes = Detect.codes(plain(String(row.summary || "") + " " + String(row.body || "")))
   var out = Object.assign({}, row)
-  if (!codes.length) return out
+  // The origin can push a code outside its keyword window in the stored body.
+  if (!codes.length && !Detect.codes(plain(row.summary) + "\n" + plain(messageBody(row))).length) return out
   // Metadata and image/command paths can repeat the secret: save a placeholder only.
   for (var key in out) if (typeof out[key] === "string") out[key] = ""
   out.summary = "Verification code"

@@ -44,6 +44,11 @@ test('a code that straddles the edge of its keyword context is read whole, for c
  // keyword) is not a code: cut there, its tail "91374" was offered for copy.
  assert.equal(features.offers({app:'Shop',summary:'Shop',body:'Order 48291374 has shipped; your verification code follows'}).codes,'')
 })
+test('a browser origin cannot move an offered verification code outside redaction',()=>{
+ const row={app:'Chromium',summary:'Your verification code',body:'https://accounts.example.org\nEnter these digits on the device you used to sign in within a minute: 482913'}
+ assert.equal(features.offers(row).code,'482913')
+ assert.doesNotMatch(JSON.stringify(features.redact(row)),/482913/)
+})
 test('redaction keeps identity but removes secrets from every persisted string and image hint',()=>{
  const row={timestamp:123,originalId:2,app:'482913',appIcon:'/tmp/482913.png',summary:'Your verification code',body:'482913',execArgv:'["open","482913"]',image:'/tmp/482913.png',actionsJson:'[]'}
  const saved=features.redact(row)
