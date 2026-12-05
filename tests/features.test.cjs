@@ -72,13 +72,16 @@ test('snoozes expire and are bounded; source names come from leading browser ide
  assert.equal(features.source({app:'Chat',body:'https://teams.microsoft.com'}),'app:Chat')
  assert.equal(features.source({app:'Firefox',desktopEntry:'firefox',body:'status.example.com\nis down'}),'app:Firefox')
  assert.deepEqual(JSON.parse(JSON.stringify(features.quietState({'*':2000,'app:Chat':3000,'app:Expired':999,'../escape':2000,'app:Far':100000000},1000))),{'*':2000,'app:Chat':3000})
+ const future=Object.fromEntries(Array.from({length:128},(_,i)=>["future:"+i,3000]))
+ assert.equal(features.quietState({...future,"app:Chat":3000},1000)["app:Chat"],3000)
  assert.equal(features.isSharing({'media.class':'Video/Source','media.name':'xdph-streaming-1'}),true)
  assert.equal(features.isSharing({'media.class':'Video/Source','media.name':'Camera'}),false)
 })
 test('source snooze archives matching cards and preserves unrelated cards and DND bypass',()=>{
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
  const rows=[{app:'Chat',timestamp:1,originalId:1},{app:'Mail',timestamp:2,originalId:2}],hidden=[]
- const state=vm.createContext({Features:features,NotificationLogic:require('../NotificationLogic.js'),NotificationUrgency:{Critical:2},preferences:{dndSilenceCritical:false},doNotDisturb:false,snoozes:{},busyKeys:{},popupModel:{get:i=>rows[i],count:2},dismissPopup:i=>hidden.push(i),scheduleSettingsSave(){},Date})
+ const state=vm.createContext({Features:features,NotificationLogic:require('../NotificationLogic.js'),NotificationUrgency:{Critical:2},preferences:{dndSilenceCritical:false},doNotDisturb:false,snoozes:{},busyKeys:{},popupModel:{get:i=>rows[i],count:2},dismissPopup:i=>hidden.push(i),settingsWriter:{stage(){}},pluginDir:"/plugin",settingsRevision:"loaded",Date})
+ state.settingsLoading=false
  state.service=state
  for(const name of ['isQuiet','shouldArchiveSilenced','snoozeSource','shouldBypassDnd','resumeSnoozes']) {
   const start=source.indexOf('  function '+name+'(');vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),state)

@@ -5,6 +5,7 @@ replaces the plugins[] entry, and an unchanged entry returns false without writi
 XDG_CONFIG_HOME points at a decoy, because the host always reads ~/.config.
 """
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -67,10 +68,23 @@ ShellRoot {
    notifications.setDoNotDisturb(false)
    loader.active = false
   }
+  function expireSnooze(): void {
+   // Start the normal expiry timer with an elapsed synthetic deadline.
+   notifications.quietNow = 0
+   notifications.snoozes = {"app:Chat": 1}
+  }
   function beginSettle(): void { settle.restart() }
   function settled(): bool { return !settle.running }
   function lastError(): string { return notifications.lastError }
 
+  property var normalCommand: null
+  function allowWriterLaunch(allow: bool): void {
+   var writer = notifications.settingsWriter
+   if (!allow) normalCommand = writer.proc.command
+   writer.proc.command = allow ? normalCommand : [Quickshell.env("HOME") + "/unavailable-wrapper"]
+  }
+  function writerBusy(): bool { return notifications.settingsWriter.busy }
+  function writerRunning(): bool { return notifications.settingsWriter.proc.running }
   function writes(): int { return fakeShell.writes }
   // omarchy-shell calls the service's peer IPC still has in flight (its "running" count).
   function peerCalls(): int {
@@ -192,11 +206,18 @@ try:
     # A failed settings migration must not let snoozing in this session create a default state file.
     legacy = Path(env["XDG_STATE_HOME"]) / "omarchy/notifications.json"
     legacy.parent.mkdir(parents=True, exist_ok=True)
-    legacy.write_text(json.dumps({"dnd": True, "snoozes": {"app:Chat": int(time.time() * 1000) + 3600000}}))
+    legacy.write_text(
+        json.dumps({"version": 4, "dnd": True, "snoozes": {"app:Chat": int(time.time() * 1000) + 3600000}})
+    )
     legacy.chmod(0)
     proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
     wait(lambda: ipc("preferences-test", "storeReady") == "true")
+    assert ipc("notifications", "setDnd", "on") == "on"
+    assert ipc("notifications", "snoozeAll", "15") == "ok"
+    assert ipc("notifications", "isDnd") == "on" and "*" in json.loads(ipc("notifications", "snoozes"))
+    assert ipc("notifications", "unsnooze", "*") == "ok" and json.loads(ipc("notifications", "snoozes")) == {}
+    assert preferences()["settingsPersistenceError"], "session-only edits lost the persistence warning"
     edit_and_unload()
     proc.stop()
     proc = None
@@ -209,6 +230,17 @@ try:
     assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
     ipc("preferences-test", "enableService", "false")
     original = state.read_bytes()
+    enable_service()
+    wait(lambda: "app:Chat" in json.loads(ipc("notifications", "snoozes")), label="loaded settings")
+    # A newer settings save while this service is running must survive expiry and unload.
+    updated = json.dumps({"version": 5, "dnd": False, "snoozes": {}}).encode()
+    replacement = base / "new-settings.json"
+    replacement.write_bytes(updated)
+    replacement.replace(state)
+    ipc("preferences-test", "expireSnooze")
+    wait(lambda: not json.loads(ipc("notifications", "snoozes")), label="snooze expired")
+    ipc("preferences-test", "enableService", "false")
+    assert state.read_bytes() == updated, "snooze expiry replaced a newer settings save"
     managed = base / "managed-state.json"
     state.unlink()
     state.symlink_to(managed)
@@ -216,20 +248,75 @@ try:
     managed.write_bytes(original)
     edit_and_unload()
     assert state.is_symlink() and managed.read_bytes() == original, "overwrote settings that became available later"
-    for invalid in [b"{bad json", b"[]", b""]:
+    for invalid in [
+        b"{bad json",
+        b"[]",
+        b"",
+        b'{"title":"Meeting agenda"}',
+        b'{"version":6,"dnd":true,"snoozes":{}}',
+    ]:
         managed.write_bytes(invalid)
         enable_service()
-        wait(lambda: ipc("preferences-test", "lastError") == "Could not read notification settings")
+        wait(
+            lambda: ipc("preferences-test", "lastError") == "Could not read notification settings",
+            label="refused unreadable or unrecognized settings",
+        )
         edit_and_unload()
         assert managed.read_bytes() == invalid, "replaced unreadable settings"
-    managed.write_bytes(original)
+    annotated = json.loads(original)
+    annotated["notes"] = "keep"
+    annotated["snoozes"]["future:calendar"] = {"label": "Meeting"}
+    managed.write_text(json.dumps(annotated))
     enable_service()
     wait(lambda: ipc("notifications", "dndState") == "on", label="restored linked DND")
     assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
     # A user edit immediately before unload must still reach the linked file.
     ipc("preferences-test", "disableDndAndUnload")
     wait(lambda: json.loads(managed.read_text())["dnd"] is False, label="saved pending DND change on unload")
+    updated = json.loads(managed.read_text())
+    assert updated["snoozes"] == annotated["snoozes"] and updated["notes"] == "keep"
     enable_service()
+    wait(lambda: "app:Chat" in json.loads(ipc("notifications", "snoozes")), label="loaded managed settings")
+    ipc("preferences-test", "allowWriterLaunch", "false")
+    ipc("notifications", "setDnd", "on")
+    wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="failed launch settles pending settings")
+    failure = "Notification settings could not be saved. Check the settings file and reload the service."
+    assert preferences().get("settingsPersistenceError") == failure
+    assert json.loads(managed.read_text()) == updated
+    ipc("preferences-test", "allowWriterLaunch", "true")
+    ipc("preferences-test", "enableService", "false")
+    enable_service()
+    assert preferences()["settingsPersistenceError"] == "" and ipc("notifications", "dndState") == "off"
+    newer = base / "new-managed.json"
+    newer.write_bytes(managed.read_bytes())
+    other_link = state.with_name("new-link")
+    other_link.symlink_to(newer)
+    pokes = center_pokes()
+    # Another settings operation holds the daemon lock while this save starts.
+    with (state.parent / "settings.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ipc("notifications", "setDnd", "on")
+        wait(lambda: ipc("preferences-test", "writerRunning") == "true", label="conditional save in flight")
+        other_link.replace(state)
+    wait(
+        lambda: "Could not save notification settings" in ipc("preferences-test", "lastError"),
+        label="reported changed settings",
+    )
+    assert (
+        state.is_symlink() and json.loads(newer.read_text()) == updated and json.loads(managed.read_text()) == updated
+    )
+    wait(lambda: center_pokes() > pokes, label="Center heard the settings failure")
+    assert preferences()["settingsPersistenceError"] == failure
+    ipc("notifications", "snoozeAll", "15")
+    assert preferences()["settingsPersistenceError"] == failure, "a later edit hid the unsaved settings"
+    assert json.loads(newer.read_text()) == updated
+    pokes = center_pokes()
+    ipc("preferences-test", "enableService", "false")
+    enable_service()
+    wait(
+        lambda: center_pokes() > pokes and preferences()["settingsPersistenceError"] == "",
+        label="Center heard recovery",
+    )
     wait(lambda: preferences()["settings"]["normalTimeoutSec"] == 8)
     assert preferences()["settings"]["compact"] is True, "read the XDG_CONFIG_HOME decoy"
     # The full raw entry is written: unknown keys stay, defaults are not filled in.
