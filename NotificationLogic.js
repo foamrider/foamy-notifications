@@ -172,23 +172,6 @@ function execArgvFromHints(hints) {
 // accepted. WHICH senders may set this hint is a separate boundary: any
 // session-bus process can, by the freedesktop protocol's design (see
 // docs/notifications.md), which is equivalent to same-uid code execution.
-// True when `text` is well-formed UTF-16: every high surrogate is followed
-// by a low one and no low one stands alone. A lone surrogate has no UTF-8
-// form, so each sink would turn it into something else (the helper's pipe
-// drops it, the process launcher sends U+FFFD): the argv shown, stored and
-// run would differ.
-function wellFormed(text) {
-  for (var i = 0; i < text.length; i++) {
-    var code = text.charCodeAt(i)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      var low = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
-      if (low < 0xdc00 || low > 0xdfff) return false
-      i++
-    } else if (code >= 0xdc00 && code <= 0xdfff) return false
-  }
-  return true
-}
-
 function parseExecArgv(value) {
   var text = String(value || "")
   if (!text) return null
@@ -203,7 +186,7 @@ function parseExecArgv(value) {
   if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 32) return null
   for (var i = 0; i < parsed.length; i++) {
     // A NUL cannot travel in an argv: Qt would cut the argument short there.
-    if (typeof parsed[i] !== "string" || parsed[i].length > 4096 || parsed[i].indexOf("\u0000") >= 0 || !wellFormed(parsed[i])) return null
+    if (typeof parsed[i] !== "string" || parsed[i].length > 4096 || parsed[i].indexOf("\u0000") >= 0) return null
   }
   if (!parsed[0] || parsed[0].charAt(0) === "-") return null
   return parsed
@@ -234,126 +217,6 @@ function parseExecActions(value) {
 function execActionsFromHints(hints) {
   var actions = parseExecActions(limitedString(stringHint(hints, "omarchy-actions"), 8192))
   return actions ? JSON.stringify(actions) : ""
-}
-
-// ---------------------------------------------------- command approval
-//
-// Any program that may show a notification can attach a command to it. Such a
-// command runs only when the user approved that exact argv (Service.runCommand).
-
-// The longest command the approval prompt shows, in displayed characters
-// (escapes included). A longer one cannot be approved.
-var COMMAND_DISPLAY_LIMIT = 2048
-// At most this many commands are always allowed (approved-commands.json; the
-// helper enforces the same bound).
-var APPROVED_COMMAND_LIMIT = 100
-
-// The characters the prompt shows as themselves: the visible printable
-// ASCII ones (U+0021 to U+007E; escapeArgument turns the space into \u{20}
-// first). Every other character shows as a \u{…} escape: letters
-// of other scripts look like Latin ones in the prompt's font (Cyrillic
-// U+0410 draws as Latin "A"), so two different commands could look alike,
-// and controls, blanks, combining and direction marks draw nothing or move
-// their neighbours.
-function visibleCodePoint(code) {
-  return code >= 0x20 && code <= 0x7e
-}
-
-// One argument as the prompt shows it, without its quotes: a quote or a
-// backslash gets a backslash; a space, a run of spaces (\u{20×N}) and every
-// character outside the visible printable ASCII ones become \u{…} (\n, \t,
-// \r for the common ones). The prompt wraps anywhere, so a plain space at the
-// end of a line would look like no space at all. A sender's own "\u{20}"
-// shows with its backslash doubled, so it never looks like a space.
-function escapeArgument(text) {
-  var out = ""
-  for (var i = 0; i < text.length; i++) {
-    var code = text.charCodeAt(i)
-    // A surrogate pair is one code point; a lone surrogate stays a hidden one.
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      var low = text.charCodeAt(i + 1)
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        var point = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
-        out += !visibleCodePoint(point) ? "\\u{" + point.toString(16).toUpperCase() + "}" : text.charAt(i) + text.charAt(i + 1)
-        i++
-        continue
-      }
-    }
-    var ch = text.charAt(i)
-    // A run of spaces would wrap or look like the gap between two
-    // arguments: it shows as one escape that says how many.
-    if (ch === " " && text.charAt(i + 1) === " ") {
-      var run = 1
-      while (text.charAt(i + run) === " ") run++
-      out += "\\u{20\u00d7" + run + "}"
-      i += run - 1
-      continue
-    }
-    if (ch === " ") out += "\\u{20}"
-    else if (ch === "\\" || ch === "\"") out += "\\" + ch
-    else if (ch === "\n") out += "\\n"
-    else if (ch === "\t") out += "\\t"
-    else if (ch === "\r") out += "\\r"
-    else if (!visibleCodePoint(code)) out += "\\u{" + code.toString(16).toUpperCase() + "}"
-    else out += ch
-  }
-  return out
-}
-
-// The command as the prompt shows it: one argument per line, each in double
-// quotes, so its boundaries are clear. Lines start with a left-to-right mark:
-// right-to-left text inside an argument cannot move the quotes or another
-// argument (the Unicode bidi algorithm reorders within a line only).
-// `fits` is false past COMMAND_DISPLAY_LIMIT.
-function commandDisplay(argv) {
-  var lines = [], length = 0
-  for (var i = 0; i < argv.length; i++) {
-    var line = "\"" + escapeArgument(String(argv[i])) + "\""
-    length += line.length
-    lines.push("‎" + line)
-  }
-  return { text: lines.join("\n"), length: length, fits: length <= COMMAND_DISPLAY_LIMIT }
-}
-
-// Exact comparison, element by element.
-function sameArgv(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-  for (var i = 0; i < a.length; i++) if (typeof a[i] !== "string" || a[i] !== b[i]) return false
-  return true
-}
-
-function commandApproved(approved, argv) {
-  for (var i = 0; i < approved.length; i++) if (sameArgv(approved[i], argv)) return true
-  return false
-}
-
-// The helper's `{"commands": [argv, …], "presets": [argv, …],
-// "removedPresets": [argv, …], "allowed": bool}` reply (approvals, allowed,
-// approve, revoke) as { commands, presets, removed, allowed }: the user's
-// grants, the built-in commands still allowed and those removed, and for
-// `allowed` whether its argv may run. Null when it is not that: every entry
-// must be a runnable argv (parseExecArgv), each list at most
-// APPROVED_COMMAND_LIMIT long. A missing list is empty; only `true` allows.
-function parseApprovals(text) {
-  var parsed
-  try { parsed = JSON.parse(String(text || "")) } catch (e) { return null }
-  if (!parsed || typeof parsed !== "object") return null
-  var commands = argvList(parsed.commands)
-  var presets = parsed.presets === undefined ? [] : argvList(parsed.presets)
-  var removed = parsed.removedPresets === undefined ? [] : argvList(parsed.removedPresets)
-  if (!commands || !presets || !removed) return null
-  return { commands: commands, presets: presets, removed: removed, allowed: parsed.allowed === true }
-}
-
-function argvList(list) {
-  if (!Array.isArray(list) || list.length > APPROVED_COMMAND_LIMIT) return null
-  var out = []
-  for (var i = 0; i < list.length; i++) {
-    var entry = list[i]
-    if (!Array.isArray(entry) || !parseExecArgv(JSON.stringify(entry))) return null
-    out.push(entry.slice())
-  }
-  return out
 }
 
 // The card's buttons in the order it draws and the number keys count them:
@@ -465,12 +328,6 @@ function popupRoles() {
 // emits its own signal, and the catch-up refresh after a row is inserted
 // usually finds the object exactly as it was snapshotted — without this,
 // one update would rewrite the file several times over.
-// Everything the card draws, as one string: an approval prompt is bound to it.
-function popupFingerprint(row) {
-  var current = row || {}
-  return JSON.stringify(POPUP_ROLES.map(function (role) { return current[role] === undefined ? null : current[role] }))
-}
-
 function popupRowChanged(row, updated) {
   var current = row || {}
   var next = updated || {}
@@ -952,13 +809,6 @@ if (typeof module !== "undefined") {
     parseExecArgv: parseExecArgv,
     parseExecActions: parseExecActions,
     execActionsFromHints: execActionsFromHints,
-    COMMAND_DISPLAY_LIMIT: COMMAND_DISPLAY_LIMIT,
-    APPROVED_COMMAND_LIMIT: APPROVED_COMMAND_LIMIT,
-    commandDisplay: commandDisplay,
-    sameArgv: sameArgv,
-    commandApproved: commandApproved,
-    parseApprovals: parseApprovals,
-    popupFingerprint: popupFingerprint,
     deeds: deeds,
     snapshotOf: snapshotOf,
     themeIcon: themeIcon,

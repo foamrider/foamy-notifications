@@ -16,8 +16,7 @@ function fixture(rows=[]) {
     cancelPendingWrites:keys=>cancelled.push(...keys),removePopupsByOriginalId(){return null},inheritPlace(){},restartLifetime(key,duration){s.lifetimes[key]=duration},
     persistPopupFile:row=>{writes.push({kind:'popup',row});return true},writeHistoryFile:row=>writes.push({kind:'history',row}),
     reportPersistenceError:message=>writes.push({kind:'error',message}),rejectNotification:n=>{n.tracked=false},
-    handleNotification:n=>writes.push({kind:'native',n}),
-    centerActionsChanged(){s.centerChanges++},centerChanges:0,checkApproval(){s.approvalChecks++},approvalChecks:0})
+    handleNotification:n=>writes.push({kind:'native',n}), centerActionsChanged(){s.centerChanges++}, centerChanges:0})
   s.service=s
   for(const name of ['isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
     const start=source.indexOf('  function '+name+'(')
@@ -72,9 +71,8 @@ test('raw replacement releases visible/history references and queued writes even
   assert.equal(n.tracked,false)
   assert.deepEqual(Object.keys(s.liveRefs),[]);assert.deepEqual(Object.keys(s.retainedHistory),[])
   assert.deepEqual(cancelled,['10-1'])
-  // The center is told, and a command prompt for this notification is checked.
   assert.equal(s.centerChanges,1)
-  flush();assert.ok(s.approvalChecks>=1);assert.equal(rows[0].summary,'Updated');assert.equal(rows[0].actionsJson,'[]')
+  flush();assert.equal(rows[0].summary,'Updated');assert.equal(rows[0].actionsJson,'[]')
   assert.equal(writes.length,0)
 })
 test('raw snapshots preserve DND/fullscreen suppression, ephemeral policy and trusted bypass',()=>{

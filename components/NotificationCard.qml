@@ -194,8 +194,8 @@ Rectangle {
           Text {
             objectName: "notificationGlyph"
             anchors.centerIn: parent
-            // A sender's glyph may be long (64 characters): only about one
-            // shows, so it cannot draw a band like the approval prompt's.
+            // A sender's glyph may be long. Clip it to the icon area so it
+            // cannot paint across the rest of the notification header.
             width: Math.min(implicitWidth, parent.width * 2)
             clip: true
             maximumLineCount: 1

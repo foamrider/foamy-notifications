@@ -210,12 +210,8 @@ Item {
       compare(hidden.count, before + 1)
       compare(feature.count, 1)
     }
-    // ui.py runs this file in a dark theme with a dim red (2.70:1 on its
-    // background): the error line and a critical card's glyph and edge must
-    // still read at 4.5:1 on the fill each is drawn on.
     function test_a_long_glyph_stays_in_its_icon_box() {
-      // 64 full blocks in the accent colour would draw a band across the
-      // header, like the command approval prompt's (CommandApproval.qml).
+      // A long sender-provided glyph must not paint across the header.
       card.glyph = "\u2588".repeat(64)
       waitForRendering(card)
       var glyph = findChild(card, "notificationGlyph")
@@ -226,6 +222,9 @@ Item {
       card.glyph = ""
       verify(!Qt.colorEqual(drawn, glyph.color), "the glyph is drawn across the header")
     }
+    // ui.py runs this file in a dark theme with a dim red (2.70:1 on its
+    // background): the error line and a critical card's glyph and edge must
+    // still read at 4.5:1 on the fill each is drawn on.
     function test_status_colours_read_on_their_fill() {
       card.urgency = 2
       card.actions = []

@@ -16,8 +16,7 @@
 //!   and gets one reply line `{"id": …, "ok": bool, "out": "<what the op
 //!   printed>", "error": "<message or ''>"}` (Python `json.dumps` format,
 //!   ASCII only), plus `"reason"` (`ambiguous` or `browser`) for a failed
-//!   focus, and (`unreadable`, `full` or `busy`) for a refused `approve` or
-//!   `revoke`. A longer line, or a last line without a newline, is discarded
+//!   focus. A longer line, or a last line without a newline, is discarded
 //!   and answered with `id` null and `Notification exceeds the storage
 //!   limit`; malformed JSON, a non-object job, a non-object `data` (a falsy
 //!   one is `{}`) and an unknown `op` are answered as failed with the id (if
@@ -27,8 +26,6 @@
 //!   standard input, one `{"source": …, "status": …}` line).
 //! - any other op runs once: its `data` is one JSON object of at most
 //!   131072 bytes on standard input; the op prints to standard output.
-//!   `approve` is refused here: only the worker, which Service.qml's
-//!   approval prompt drives, adds an approved command.
 //!   A failure (also a missing or unknown op, read before nothing else)
 //!   prints `foamy.notifications: <message>` on standard error and exits 1.
 //!
@@ -98,28 +95,6 @@
 //!   workspace], "pointer": "<monitor under the cursor, scaled and
 //!   rotated>"}`.
 //!
-//! - `approvals {}`: prints `{"commands": [argv, …], "presets": [argv, …],
-//!   "removedPresets": [argv, …]}`, the commands the user always allows, the
-//!   built-in ones (approvals::PRESETS) the user did not remove and those
-//!   they removed (`approved-commands.json` in the state directory:
-//!   `{"version": 1, "commands": [argv, …], "removedPresets": [argv, …]}`
-//!   and no other key, at most 100 argvs of 1–32 strings in each list, a
-//!   repeated one counted once, at most 262144 bytes). A missing file holds
-//!   none and removes none. A symlink, a file that is not a regular file, not
-//!   owned by this user or writable by others, an oversized file or one in
-//!   another format fails with reason `unreadable` and is left as it is.
-//! - `allowed {argv}`: the same list with `"allowed": bool`, whether `argv`
-//!   runs without the prompt, read from the file as it is now.
-//! - `approve {argv}`: adds `argv` once (an argv as above), or brings back a
-//!   removed built-in, writes the file atomically (mode 0600) and prints the
-//!   list; reason `full` at 100 commands, `unreadable` as above (nothing is
-//!   written then).
-//! - `revoke {argv}`: removes every copy of `argv` (a built-in: stores its
-//!   removal), then prints the list.
-//! - `approve` and `revoke` hold `approved-commands.lock` (flock) from their
-//!   read to their replace, so two helper processes never change the file
-//!   from the same old copy; reason `busy` when another holds it for 2 s.
-//!
 //! Every `hyprctl` call has a 3 s deadline and at most 4 MiB of output.
 //!
 //! # Images
@@ -152,7 +127,6 @@ use std::process::ExitCode;
 
 use serde_json::{Map, Value, json};
 
-mod approvals;
 mod focus;
 mod images;
 mod ops;
@@ -186,11 +160,6 @@ pub enum Error {
         reason: &'static str,
         message: &'static str,
     },
-    /// Refused with a machine-readable reason (approved commands).
-    Refused {
-        reason: &'static str,
-        message: String,
-    },
 }
 
 impl From<io::Error> for Error {
@@ -206,7 +175,6 @@ impl Error {
             Error::Os(error) => error.to_string(),
             Error::Process { message, .. } => message.clone(),
             Error::Focus { message, .. } => (*message).into(),
-            Error::Refused { message, .. } => message.clone(),
         }
     }
 
@@ -226,7 +194,6 @@ impl Error {
             },
             Error::Process { kind, .. } => kind,
             Error::Focus { .. } => "FocusMiss",
-            Error::Refused { .. } => "Refused",
         }
     }
 }
@@ -334,10 +301,6 @@ fn operation(name: &str) -> Option<Operation> {
         "migrate" => ops::migrate,
         "settings-read" => settings::read,
         "settings-save" => settings::save,
-        "approvals" => approvals::approvals,
-        "allowed" => approvals::allowed,
-        "approve" => approvals::approve,
-        "revoke" => approvals::revoke,
         _ => return None,
     })
 }
@@ -445,7 +408,7 @@ fn serve() -> Result<(), Error> {
                     message
                 };
                 reply.insert("error".into(), Value::String(message));
-                if let Error::Focus { reason, .. } | Error::Refused { reason, .. } = error {
+                if let Error::Focus { reason, .. } = error {
                     reply.insert("reason".into(), json!(reason));
                 }
             }
@@ -473,10 +436,6 @@ fn once(op: &OsStr) -> Result<(), Error> {
         return Err(Error::Value("Expected an object".into()));
     };
     let name = op.to_str().unwrap_or("");
-    // An approval comes only from the prompt, through the worker.
-    if name == "approve" {
-        return Err(Error::Value("approve runs only in the worker".into()));
-    }
     let run =
         operation(name).ok_or_else(|| Error::Key(pyjson::repr(&json!(op.to_string_lossy()))))?;
     let mut out = Vec::new();

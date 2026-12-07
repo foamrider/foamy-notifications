@@ -7,7 +7,6 @@ import signal
 import struct
 import subprocess
 import sys
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,18 +16,6 @@ from helperproc import Sandbox, prefix
 LIMIT = 131072
 FOCUS = 'hl.dsp.focus({ window = "address:'
 QML_JS = Path(__file__).with_name("qml-js.cjs")
-# The helper's built-in approved commands (native/src/approvals.rs PRESETS).
-PRESETS = [
-    ["omarchy-menu-keybindings"],
-    ["omarchy-shell", "shell", "toggle", "omarchy.network"],
-    ["omarchy", "menu", "summon", "setup.default.agent"],
-]
-
-
-def listing(commands, removed=()):
-    """The list the helper prints: commands, active and removed built-ins."""
-    removed = [preset for preset in PRESETS if preset in removed]
-    return {"commands": commands, "presets": [p for p in PRESETS if p not in removed], "removedPresets": removed}
 
 
 def card_image(uri, images_dir):
@@ -319,157 +306,6 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(self.box.run("forget", {}).returncode, 1)
         self.assertFalse((self.box.root / "nope").exists())
 
-    def test_approved_commands_are_added_once_removed_and_kept_private(self):
-        file = self.box.base / "approved-commands.json"
-        [empty] = self.box.serve([{"id": 1, "op": "approvals", "data": {}}])
-        self.assertEqual((empty["ok"], json.loads(empty["out"])), (True, listing([])))
-        self.assertFalse(file.exists(), "reading must not create the file")
-        argv = ["omarchy-shell", "-q", "foamy.zendesk", "show", "48 21"]
-        replies = self.box.serve(
-            [
-                {"id": 1, "op": "approve", "data": {"argv": argv}},
-                {"id": 2, "op": "approve", "data": {"argv": argv}},
-                {"id": 3, "op": "approve", "data": {"argv": ["other"]}},
-            ]
-        )
-        self.assertTrue(all(reply["ok"] for reply in replies), replies)
-        self.assertEqual(json.loads(replies[-1]["out"]), listing([argv, ["other"]]))
-        self.assertEqual(json.loads(file.read_text()), {"version": 1, "commands": [argv, ["other"]]})
-        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
-        # Only an exact argv is removed: a near match leaves the list alone.
-        near = self.box.job("revoke", {"argv": argv[:-1] + ["48", "21"]})
-        self.assertEqual(json.loads(near["out"])["commands"], [argv, ["other"]])
-        gone = self.box.job("revoke", {"argv": argv})
-        self.assertEqual(json.loads(gone["out"]), listing([["other"]]))
-        self.assertEqual(json.loads(file.read_text())["commands"], [["other"]])
-        for bad in [[], ["-rf"], [""], ["prog", 1], "prog", ["prog", "a\0b"]]:
-            reply = self.box.job("approve", {"argv": bad})
-            self.assertFalse(reply["ok"], bad)
-        self.assertEqual(json.loads(file.read_text())["commands"], [["other"]])
-
-    def test_built_in_commands_stay_removed_until_approved_and_add_to_nothing(self):
-        file = self.box.base / "approved-commands.json"
-        keys, network = PRESETS[0], PRESETS[1]
-        removed = self.box.job("revoke", {"argv": keys})
-        self.assertEqual(json.loads(removed["out"]), listing([], [keys]))
-        self.assertEqual(json.loads(file.read_text()), {"version": 1, "commands": [], "removedPresets": [keys]})
-        # Read again (a restart): still removed. A near match removes nothing more.
-        self.assertEqual(json.loads(self.box.job("approvals", {})["out"])["presets"], PRESETS[1:])
-        self.box.job("revoke", {"argv": network + ["x"]})
-        self.assertEqual(json.loads(file.read_text())["removedPresets"], [keys])
-        # A built-in does not count as one of the 100, and Always allow brings it back.
-        file.write_text(
-            json.dumps({"version": 1, "commands": [["p%d" % i] for i in range(100)], "removedPresets": [keys]})
-        )
-        back = self.box.job("approve", {"argv": keys})
-        self.assertTrue(back["ok"], back)
-        self.assertEqual(json.loads(back["out"])["presets"], PRESETS)
-        self.assertNotIn("removedPresets", json.loads(file.read_text()))
-        self.assertEqual(len(json.loads(file.read_text())["commands"]), 100)
-        # A repeated entry (a hand edit) counts once and is written once.
-        file.write_text(
-            json.dumps({"version": 1, "commands": [["a"], ["a"]], "removedPresets": [keys] * 7 + [network]})
-        )
-        self.assertEqual(json.loads(self.box.job("approvals", {})["out"]), listing([["a"]], [keys, network]))
-        self.assertTrue(self.box.job("revoke", {"argv": PRESETS[2]})["ok"])
-        written = json.loads(file.read_text())
-        self.assertEqual((written["commands"], len(written["removedPresets"])), ([["a"]], 3), written)
-        self.assertEqual(json.loads(self.box.job("approvals", {})["out"])["presets"], [])
-        # An unknown key (a misspelt "removedPresets") makes the file unreadable.
-        file.write_text(json.dumps({"version": 1, "commands": [], "removedPreset": [keys]}))
-        unknown = self.box.job("allowed", {"argv": keys})
-        self.assertEqual((unknown["ok"], unknown.get("reason")), (False, "unreadable"), unknown)
-        self.assertIn("unknown key", unknown["error"])
-
-    def test_two_helper_processes_never_bring_back_what_the_other_removed(self):
-        # The worker and one-shot `revoke` calls change the file at the same
-        # time; each change holds the lock from its read to its replace.
-        file = self.box.base / "approved-commands.json"
-        self.box.base.mkdir(parents=True)
-        names = ["p%d" % i for i in range(80)]
-        file.write_text(json.dumps({"version": 1, "commands": [[name] for name in names]}))
-        file.chmod(0o600)
-        done, lock = [], threading.Lock()
-
-        def one_shot(part):
-            for name in part:
-                if self.box.run("revoke", {"argv": [name]}).returncode == 0:
-                    with lock:
-                        done.append(name)
-
-        threads = [threading.Thread(target=one_shot, args=(names[40 + i :: 4],)) for i in range(4)]
-        for thread in threads:
-            thread.start()
-        replies = self.box.serve([{"id": i, "op": "revoke", "data": {"argv": [names[i]]}} for i in range(40)])
-        for thread in threads:
-            thread.join()
-        done += [names[reply["id"]] for reply in replies if reply["ok"]]
-        self.assertGreater(len(done), 60, "most removals went through")
-        left = [argv[0] for argv in json.loads(file.read_text())["commands"]]
-        self.assertEqual([name for name in done if name in left], [], "a removal that reported success came back")
-        self.assertEqual(sorted(left + done, key=names.index), names)
-        # Another process holding the lock: a change fails as busy and changes nothing.
-        before = file.read_bytes()
-        holder = subprocess.Popen(
-            ["flock", str(self.box.base / "approved-commands.lock"), "sleep", "4"], cwd=self.box.root
-        )
-        self.addCleanup(holder.wait)
-        self.addCleanup(holder.kill)
-        time.sleep(0.5)
-        busy = self.box.job("revoke", {"argv": [left[0]] if left else ["p0"]})
-        self.assertEqual((busy["ok"], busy.get("reason")), (False, "busy"), busy)
-        self.assertEqual(file.read_bytes(), before)
-
-    def test_allowed_answers_for_one_exact_argv_from_the_file_now(self):
-        file = self.box.base / "approved-commands.json"
-        reply = self.box.job("allowed", {"argv": PRESETS[1]})
-        self.assertEqual(json.loads(reply["out"]), dict(listing([]), allowed=True))
-        self.assertFalse(file.exists(), "asking must not create the file")
-        self.assertTrue(self.box.job("approve", {"argv": ["prog", "a b"]})["ok"])
-        for argv, granted in ((["prog", "a b"], True), (["prog", "a", "b"], False), (["prog"], False)):
-            self.assertEqual(json.loads(self.box.job("allowed", {"argv": argv})["out"])["allowed"], granted, argv)
-        # A hand edit counts at the next question; nothing is cached.
-        file.write_text(json.dumps({"version": 1, "commands": [], "removedPresets": [PRESETS[1]]}))
-        for argv in (["prog", "a b"], PRESETS[1]):
-            self.assertFalse(json.loads(self.box.job("allowed", {"argv": argv})["out"])["allowed"], argv)
-        self.assertTrue(json.loads(self.box.job("allowed", {"argv": PRESETS[0]})["out"])["allowed"])
-        self.assertFalse(self.box.job("allowed", {"argv": []})["ok"])
-        file.write_text("{not json")
-        self.assertEqual(self.box.job("allowed", {"argv": PRESETS[0]}).get("reason"), "unreadable")
-
-    def test_a_broken_symlinked_or_full_approvals_file_approves_nothing_and_is_kept(self):
-        file = self.box.base / "approved-commands.json"
-        self.box.base.mkdir(parents=True)
-        real = self.box.root / "elsewhere.json"
-        real.write_text(json.dumps({"version": 1, "commands": [["prog"]]}))
-        cases = {
-            "broken": lambda: file.write_text("{not json"),
-            "wrong shape": lambda: file.write_text(json.dumps({"version": 1, "commands": [["prog", 7]]})),
-            "oversized": lambda: file.write_text(json.dumps({"version": 1, "commands": []}) + " " * 262144),
-            "symlink": lambda: file.symlink_to(real),
-            "writable by others": lambda: (
-                file.write_text(json.dumps({"version": 1, "commands": []})),
-                file.chmod(0o620),
-            ),
-        }
-        for name, make in cases.items():
-            file.unlink(missing_ok=True)
-            make()
-            before = file.read_bytes() if not file.is_symlink() else None
-            for op, data in (("approvals", {}), ("approve", {"argv": ["new"]}), ("revoke", {"argv": ["prog"]})):
-                reply = self.box.job(op, data)
-                self.assertEqual((reply["ok"], reply.get("reason")), (False, "unreadable"), (name, op, reply))
-            if before is None:
-                self.assertTrue(file.is_symlink(), name)
-                self.assertEqual(json.loads(real.read_text())["commands"], [["prog"]])
-            else:
-                self.assertEqual(file.read_bytes(), before, name + ": the file was changed")
-        file.unlink()
-        file.write_text(json.dumps({"version": 1, "commands": [["p%d" % i] for i in range(100)]}))
-        full = self.box.job("approve", {"argv": ["one more"]})
-        self.assertEqual((full["ok"], full.get("reason")), (False, "full"), full)
-        self.assertTrue(self.box.job("approve", {"argv": ["p7"]})["ok"], "an approved command is no new entry")
-
     def test_empty_state_home_means_the_default(self):
         # Service reads ~/.local/state when XDG_STATE_HOME is empty; the helper must write there too.
         env = dict(self.box.env, XDG_STATE_HOME="")
@@ -558,17 +394,6 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(result.stderr.decode().startswith("foamy.notifications: "))
         self.assertEqual(self.box.run(None, {}, args=[]).returncode, 1)
         self.assertEqual(self.box.ok("read", raw=b"{}"), "")
-        # Only the worker may approve: the command line adds no grant and
-        # brings back no removed built-in.
-        file = self.box.base / "approved-commands.json"
-        self.assertEqual(self.box.run("approve", {"argv": ["prog"]}).returncode, 1)
-        self.assertFalse(file.exists())
-        self.assertTrue(self.box.job("revoke", {"argv": PRESETS[0]})["ok"])
-        before = file.read_bytes()
-        refused = self.box.run("approve", {"argv": PRESETS[0]})
-        self.assertEqual(refused.returncode, 1)
-        self.assertIn("approve runs only in the worker", refused.stderr.decode())
-        self.assertEqual(file.read_bytes(), before)
 
     def test_fifo_image_cannot_block_storage(self):
         fifo = self.box.root / "fifo"
