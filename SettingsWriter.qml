@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell.Io
 import "kit/FoamyNative.js" as FoamyNative
+import "NotificationLogic.js" as NotificationLogic
 
 // A settings write belongs to the user's edit and can finish after the service Loader unloads.
 QtObject {
@@ -73,7 +74,9 @@ QtObject {
     var previous = sending.revision, revision = ""
     if (code === 0) {
       try {
-        revision = String(JSON.parse(reply.text).revision || "")
+        const saved = JSON.parse(reply.text)
+        if (saved && NotificationLogic.validRevision(saved.revision))
+          revision = saved.revision
       } catch (e) {
         console.warn("foamy.notifications: invalid settings save reply")
       }

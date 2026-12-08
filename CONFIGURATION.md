@@ -358,37 +358,9 @@ bash tests/kit-check.sh
 FOAMY_HELPER="[\"$PWD/bin/aarch64/foamy-notifications-helper\"]" python3 -m unittest discover -s tests -p '*_test.py'
 ```
 
-The tests need Python 3; the plugin does not.
-
-```sh
-omarchy plugin validate .
-node --test tests/*.test.cjs
-python3 -m unittest discover -s tests -p '*_test.py' -v
-python3 tests/render.py
-python3 tests/ui.py
-python3 tests/browser-ui.py
-python3 tests/motion.py
-python3 tests/runtime.py
-# The overflow queue: order, timers, replacements, CloseNotification, DND,
-# restart survival, screen space, the hover rule and the hold while hovered,
-# an output that goes away, plus the stock IPC contract and no running timer
-# at idle:
-python3 tests/overflow-runtime.py
-# The shipped popup windows on two offscreen outputs: which output shows
-# which cards and the waiting count, and no binding loop or TypeError in the
-# log while cards show, go and the windows unmap:
-python3 tests/windows-runtime.py
-# Stalled-worker floods, raw 4 MiB buffers, replacements, context backlog,
-# a failing context query, and a helper that dies and restarts with backoff:
-python3 tests/queue-runtime.py
-# Center preference saves through the host API (shell.updateEntryInline):
-python3 tests/preferences-runtime.py
-# Real popup image intake: D-Bus hint, helper conversion, card image
-# (needs ImageMagick 7 and file):
-python3 tests/images-ui.py
-# Also exercise the center, if its checkout is available:
-FOAMY_CENTER_SOURCE=/path/to/foamy-notification-center python3 tests/runtime.py
-```
+Run `tests/validate.sh` for the offscreen checks. The [test suite](tests/suite.sh)
+lists each command. Set `FOAMY_CENTER_SOURCE` to a Notification Center checkout to
+exercise the peer integration in `tests/runtime.py`.
 
 These tests put real popups on the live desktop (layer-shell surfaces on the
 running compositor), so they run only on purpose: each one refuses to start,

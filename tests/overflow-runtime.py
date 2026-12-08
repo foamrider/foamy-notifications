@@ -139,10 +139,14 @@ HANDLERS
   // The service's timers and frame clocks that run now; at idle there must be none.
   function runningClocks(): string {
    var out = []
-   for (var i = 0; i < notifications.resources.length; i++) {
-    var o = notifications.resources[i]
-    if (o && o.running === true && (o.interval !== undefined || o.frameTime !== undefined)) out.push(o.interval !== undefined ? o.interval : "frame")
+   function visit(item) {
+    for (var i = 0; i < item.resources.length; i++) {
+     var o = item.resources[i]
+     if (o && o.running === true && (o.interval !== undefined || o.frameTime !== undefined)) out.push(o.interval !== undefined ? o.interval : "frame")
+    }
+    for (var j = 0; j < item.children.length; j++) visit(item.children[j])
    }
+   visit(notifications)
    return JSON.stringify(out)
   }
   function stack(): string {
@@ -331,6 +335,31 @@ def reset():
 
 try:
     wait(lambda: ipc("notifications", "ping") == "ok" and state()["storeReady"], "startup", 30)
+
+    # Restore a private popup store with two free slots. Only the normal
+    # card's wait expired while the shell was down.
+    process.stop()
+    configure(maxWaitSec=60)
+    restart_at = int(time.time() * 1000)
+    for ident, title, urgency, age in (
+        (201, "Overdue normal", 1, 90000),
+        (202, "Waiting critical", 2, 80000),
+        (203, "Fresh normal", 1, 1000),
+    ):
+        stamp = restart_at - age
+        entry = dict(originalId=ident, summary=title, timestamp=stamp, urgency=urgency, queued=True, waitingSince=stamp)
+        (state_dir / "popups" / f"{stamp}-{ident}.json").write_text(json.dumps(entry))
+    process = start()
+    wait(
+        lambda: state()["storeReady"] and len(shown()) == 2 and settled(), "restored waiting cards take free slots", 30
+    )
+    assert "201" not in times()["shown"], "an overdue normal card took a free slot on restart"
+    assert shown() == ["202", "203"] and not queue(), state()
+    wait(lambda: set(files("history")) == {"201"} and set(files("popups")) == {"202", "203"}, "restored files settle")
+    saved = files("popups")
+    assert saved["203"]["deadline"] >= restart_at + 30000 and "deadline" not in saved["202"]
+    reset()
+    print("PASS: restart archives overdue waiting cards before assigning free slots")
 
     # Stock IPC contract: Omarchy's bindings, scripts and the center call these
     # methods on the "notifications" target, so the running shell must register each one.
