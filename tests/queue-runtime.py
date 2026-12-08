@@ -168,6 +168,8 @@ settings = base / "state/foamy-notifications/state.json"
 settings.parent.mkdir(parents=True, exist_ok=True)
 saved_snoozes = {"app:Chat": int(time.time() * 1000) + 3600000}
 settings.write_text(json.dumps({"version": 5, "dnd": True, "snoozes": saved_snoozes}))
+# Build the large D-Bus variant before starting the clock on the held settings reply.
+raw = GLib.Variant("(iiibiiay)", (1024, 1024, 4096, True, 8, 4, bytes([40, 80, 120, 255]) * (1024 * 1024)))
 settings_gate.touch()
 log = (base / "runtime.log").open("w")
 process = hostenv.ProcessGroup(["quickshell", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
@@ -231,7 +233,6 @@ def send(title, icon="foot", replace=0, hints="{'urgency': <byte 2>}"):
 
 # A persistent sender delivers valid 4 MiB pixel buffers without command-line size limits.
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-raw = GLib.Variant("(iiibiiay)", (1024, 1024, 4096, True, 8, 4, bytes([40, 80, 120, 255]) * (1024 * 1024)))
 
 
 def send_buffer(title, alias="image-data", replace=0, file_hint=""):
@@ -326,6 +327,11 @@ try:
     # Delay the actual settings-read reply, including its disk revision.
     wait(settings_started.exists, "settings reply held", 30)
     assert ipc("notifications", "isDnd") == "off" and json.loads(ipc("notifications", "snoozes")) == {}
+    send("Startup notification")
+    send_buffer("Startup raw notification")
+    withdrawn = send("Startup before withdrawal")
+    notify_then_close(withdrawn, "Updated before startup withdrawal", "foot", {})
+    assert state()["popups"] == 0, "startup notification appeared before settings loaded"
     attempts = [
         ("setDnd", "off"),
         ("setDnd", "on"),
@@ -341,6 +347,17 @@ try:
     wait(lambda: ipc("notifications", "isDnd") == "on", "hydrated saved DND")
     assert json.loads(ipc("notifications", "snoozes")) == saved_snoozes
     assert not json.loads(ipc("foamy.notifications", "preferences"))["settingsPersistenceError"]
+
+    history = settings.parent / "history"
+    wait(lambda: not state()["busy"] and len(list(history.glob("*.json"))) == 3, "startup arrivals archived")
+    assert {json.loads(path.read_text())["summary"] for path in history.glob("*.json")} == {
+        "Startup notification",
+        "Startup raw notification",
+        "Updated before startup withdrawal",
+    }
+    assert state()["popups"] == 0 and not list((settings.parent / "popups").glob("*.json"))
+    assert ipc("notifications", "clear") == "ok"
+    wait(lambda: not state()["busy"], "startup history cleared")
 
     # The next batch arrives before the first save returns its new revision.
     settings_started.unlink()
@@ -367,7 +384,6 @@ try:
     ipc("notifications", "setDnd", "on")
     send_buffer("Action retained through failed clear", alias="")
     wait(lambda: not state()["busy"] and state()["retainedActions"] == 1, "DND action retained")
-    history = base / "state/foamy-notifications/history"
     held = history.with_name("held-history")
     history.rename(held)
     history.touch()

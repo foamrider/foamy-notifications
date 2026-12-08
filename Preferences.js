@@ -18,12 +18,16 @@ function applyNumericAndBooleanSettings(entry, settings) {
     settings[name] = entry[name]
   }
 }
+function notificationEntry(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw Error("Invalid configuration object")
+  if (config.plugins === undefined) return {}
+  if (!Array.isArray(config.plugins)) throw Error("Invalid plugins list")
+  return config.plugins.find(function(entry) { return entry && entry.id === "foamy.notifications" }) || {}
+}
 function parse(raw) {
   var settings = defaults()
   try {
-    var config = JSON.parse(raw)
-    var entries = Array.isArray(config.plugins) ? config.plugins : []
-    var entry = entries.filter(function(e) { return e && e.id === "foamy.notifications" })[0] || {}
+    var entry = notificationEntry(JSON.parse(raw))
     applyNumericAndBooleanSettings(entry, settings)
     if (entry.browserGrouping !== undefined) {
       if (["browser", "hostname", "none"].indexOf(entry.browserGrouping) < 0) throw Error("Invalid browserGrouping")

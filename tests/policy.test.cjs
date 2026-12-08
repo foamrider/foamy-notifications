@@ -26,6 +26,15 @@ test('number settings take their documented whole-number range',()=>{
   }
  }
 });
+test('malformed settings containers are refused and an absent plugin uses defaults',()=>{
+ for(const config of [[], null, true, 1, 'text', {plugins:{}}, {plugins:null}, {plugins:'text'}]) {
+  const parsed=P.parse(JSON.stringify(config));
+  assert.equal(parsed.settings,null,JSON.stringify(config));
+  assert.ok(parsed.error);
+ }
+ for(const config of [{}, {plugins:[]}, {plugins:[{id:'other.plugin'}]}])
+  assert.deepEqual(P.parse(JSON.stringify(config)).settings,P.defaults());
+});
 test('structured settings are checked: JSON, enums, named monitor, browser mappings',()=>{
  assert.match(P.parse('{').error,/SyntaxError/);
  const mapping={origin:'outlook.office.com',windowClass:'vivaldi-x'};

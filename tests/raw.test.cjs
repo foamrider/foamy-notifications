@@ -9,7 +9,7 @@ function fixture(rows=[]) {
   const s=vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"),snoozes:{},NotificationUrgency:{Critical:2},
     liveRefs:{},liveKeys:{},retainedHistory:{},pendingNotifications:[],busyKeys:{},handledKeys:{},lifetimes:{},
     updateSignals:JSON.parse(source.match(/readonly property var updateSignals: (\[[\s\S]*?\])/)[1]),
-    preferences:{monitor:'focused',suppressFullscreen:false},doNotDisturb:false,
+    preferences:{monitor:'focused',suppressFullscreen:false},doNotDisturb:false,deliveryReady:true,
     Qt:{callLater:fn=>later.push(fn)},snapshotOf:n=>Logic.snapshotOf(n,1000),
     suppressForFullscreen:()=>false,refreshContext(){},scheduleRebuild(){},durationFor:()=>5000,
     popupModel:{get:i=>rows[i],get count(){return rows.length},setProperty(i,key,value){rows[i][key]=value},insert(i,row){rows.splice(i,0,row)}},
@@ -18,7 +18,7 @@ function fixture(rows=[]) {
     reportPersistenceError:message=>writes.push({kind:'error',message}),rejectNotification:n=>{n.tracked=false},
     handleNotification:n=>writes.push({kind:'native',n}), centerActionsChanged(){s.centerChanges++}, centerChanges:0})
   s.service=s
-  for(const name of ['isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
+  for(const name of ['needsMonitorContext','isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
     const start=source.indexOf('  function '+name+'(')
     vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),s)
   }
@@ -26,7 +26,7 @@ function fixture(rows=[]) {
 }
 function notification(image='image://qsimage/1') {
   const handlers={},names=JSON.parse(source.match(/readonly property var updateSignals: (\[[\s\S]*?\])/)[1])
-  const signals=Object.fromEntries(names.map(name=>[name,{connect:handler=>(handlers[name] ||= []).push(handler)}]))
+  const signals=Object.fromEntries(names.concat('closed').map(name=>[name,{connect:handler=>(handlers[name] ||= []).push(handler)}]))
   return {id:1,appName:'Chat',appIcon:'chat',summary:'Hello',body:'Message',image,hints:{},urgency:1,actions:[{identifier:'reply',text:'Reply'}],tracked:false,
     ...signals,emit(name){(handlers[name] || []).slice().forEach(handler=>handler())},change(image){this.image=image;this.emit('imageChanged')}}
 }
