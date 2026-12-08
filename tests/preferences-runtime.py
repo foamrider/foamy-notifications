@@ -33,6 +33,7 @@ worker = app / "plugin/bin" / os.uname().machine / "foamy-notifications-helper"
 worker.rename(worker.with_suffix(".real"))
 worker.write_text(
     '#!/bin/sh\nif [ "$1" = serve ]; then while [ -f "$HOME/hold-read" ]; do sleep 0.02; done; fi\n'
+    'if [ "$1" = settings-save ] && [ -f "$HOME/bad-save-reply" ]; then cat >/dev/null; cat "$HOME/bad-save-reply"; exit 0; fi\n'
     'exec "$0.real" "$@"\n'
 )
 worker.chmod(0o755)
@@ -319,6 +320,16 @@ try:
     ipc("preferences-test", "enableService", "false")
     enable_service()
     assert preferences()["settingsPersistenceError"] == "" and ipc("notifications", "dndState") == "off"
+    # A successful exit with a malformed receipt cannot confirm persistence.
+    bad_reply = home / "bad-save-reply"
+    bad_reply.write_text(json.dumps({"revision": ["not-a-revision"]}))
+    ipc("notifications", "setDnd", "on")
+    wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="malformed receipt settles the writer")
+    assert preferences()["settingsPersistenceError"] == failure, "malformed settings receipt confirmed a save"
+    assert json.loads(managed.read_text()) == updated
+    bad_reply.unlink()
+    ipc("preferences-test", "enableService", "false")
+    enable_service()
     newer = base / "new-managed.json"
     newer.write_bytes(managed.read_bytes())
     other_link = state.with_name("new-link")

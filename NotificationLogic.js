@@ -373,12 +373,16 @@ function historyEntry(value, normalUrgency) {
   }
 }
 
+function validRevision(revision) {
+  return typeof revision === "string" && /^[0-9a-f]{64}\.-?[0-9]+\.[0-9]+$/.test(revision)
+}
+
 // The helper validates the disk format. Its revision identifies the exact
 // bytes and inode that supplied this view of DND and snoozes.
 function parseSettings(raw) {
   try {
     var state = JSON.parse(raw)
-    if (state && typeof state.revision === "string" && /^[0-9a-f]{64}\.-?[0-9]+\.[0-9]+$/.test(state.revision) &&
+    if (state && validRevision(state.revision) &&
         typeof state.dnd === "boolean" && state.snoozes && typeof state.snoozes === "object" && !Array.isArray(state.snoozes))
       return state
   } catch (e) {
@@ -515,6 +519,12 @@ function popupExpired(entry, duration, now) {
   return (Number(now) - Number((entry || {}).timestamp || 0)) >= lifetime
 }
 
+// Check each waiting row before grouping: an expired duplicate must not
+// supply the group's identity or its place in line when a slot opens.
+function waitingExpired(urgency, waitingSince, now, maxWait) {
+  return urgency !== 2 && waitingSince !== undefined && now - waitingSince >= maxWait
+}
+
 // ---------------------------------------------------- overflow queue
 //
 // At most `limit` cards show; the others wait for a free slot instead of going
@@ -562,9 +572,9 @@ function popupExpired(entry, duration, now) {
 // The queue holds at most `queueLimit` notifications: past it the oldest
 // waiting non-critical one (else the oldest waiting one) is `evicted`.
 //
-// A non-critical notification waits at most `maxWait` ms: past it, it is
-// `aged` (to history), so no flood of normal cards can keep a later one off
-// the screen for longer than that. Its clock is `waitingSince` (ms, by key),
+// A non-critical notification waits at most `maxWait` ms: at its deadline,
+// the caller expires it before grouping, so no flood of normal cards can
+// keep a later one off the screen for longer than that. Its clock is `waitingSince` (ms, by key),
 // the time it started waiting: when it arrived, or when it was sent back to
 // the queue; a key without one starts waiting `now` (a replacement inherits
 // the replaced card's clock, see Service.inheritPlace). Each key ages on its
@@ -577,49 +587,54 @@ function popupExpired(entry, duration, now) {
 // `held` groups (arrivals while the pointer is over the stack) wait whatever
 // their urgency and whatever room there is: they take no slot until the hold
 // ends. A group on screen, or one that cannot wait, is never held.
-function planStack(groups, options) {
-  var o = options || {}
-  var limit = Math.max(1, Math.floor(Number(o.limit)) || 1)
-  var shown = o.shown || {}, waited = o.waiting || {}, ranks = o.ranks || {}, arrivals = o.arrivals || {}, since = o.since || {}
+
+function stackEntries(groups, o, arrivalOf) {
+  var shown = o.shown || {}, waited = o.waiting || {}, ranks = o.ranks || {}, since = o.since || {}
   var pinned = o.pinned || function() { return false }
   var canWait = o.canWait || function() { return true }
   var held = o.held || function() { return false }
-  function arrivalOf(key) {
-    var value = arrivals[key] !== undefined ? Number(arrivals[key]) : Number(String(key).split("-")[0])
-    return isFinite(value) ? value : 0
-  }
-  var entries = []
-  for (var i = 0; i < groups.length; i++) {
-    var group = groups[i]
+  return groups.map(function(group, i) {
     var keys = group.keys && group.keys.length ? group.keys : [group.key]
     var entry = {group: group, index: i, shown: false, waited: false, rank: null, since: null, arrival: Infinity, canWait: !!canWait(group)}
     for (var k = 0; k < keys.length; k++) {
       if (shown[keys[k]]) entry.shown = true
       if (waited[keys[k]]) entry.waited = true
       var rank = Number(ranks[keys[k]])
-      if (ranks[keys[k]] !== undefined && isFinite(rank) && (entry.rank === null || rank > entry.rank)) entry.rank = rank
+      if (isFinite(rank) && (entry.rank === null || rank > entry.rank)) entry.rank = rank
       var shownSince = Number(since[keys[k]])
-      if (since[keys[k]] !== undefined && isFinite(shownSince) && (entry.since === null || shownSince < entry.since)) entry.since = shownSince
+      if (isFinite(shownSince) && (entry.since === null || shownSince < entry.since)) entry.since = shownSince
       entry.arrival = Math.min(entry.arrival, arrivalOf(keys[k]))
     }
     var critical = group.urgency === 2
     entry.held = !entry.shown && entry.canWait && !!held(group)
     if (entry.shown) entry.tier = pinned(group) ? 0 : critical ? 1 : 2
     else entry.tier = !entry.canWait ? 0 : critical ? 1 : 3
-    entries.push(entry)
-  }
-  entries.sort(function(a, b) {
-    if (a.tier !== b.tier) return a.tier - b.tier
-    // Criticals: the newest first, shown or not; at equal arrival the one on screen stays.
-    if (a.tier === 1) return b.arrival - a.arrival || (a.shown === b.shown ? 0 : a.shown ? -1 : 1) || a.index - b.index
-    if (a.shown !== b.shown) return a.shown ? -1 : 1
-    if (a.shown) {
-      var first = a.since === null ? -Infinity : a.since, second = b.since === null ? -Infinity : b.since
-      return first !== second ? first - second : b.index - a.index
-    }
-    if (!a.canWait) return a.index - b.index
-    return a.arrival - b.arrival || b.index - a.index
+    return entry
   })
+}
+
+function stackOrder(a, b) {
+  if (a.tier !== b.tier) return a.tier - b.tier
+  // Criticals: the newest first, shown or not; at equal arrival the one on screen stays.
+  if (a.tier === 1) return b.arrival - a.arrival || (a.shown === b.shown ? 0 : a.shown ? -1 : 1) || a.index - b.index
+  if (a.shown !== b.shown) return a.shown ? -1 : 1
+  if (a.shown) {
+    var first = a.since === null ? -Infinity : a.since, second = b.since === null ? -Infinity : b.since
+    return first !== second ? first - second : b.index - a.index
+  }
+  if (!a.canWait) return a.index - b.index
+  return a.arrival - b.arrival || b.index - a.index
+}
+
+// Queue order, the order they show in: criticals newest first, then the
+// others oldest first (a card just sent back waits in its arrival turn too).
+function waitOrder(a, b) {
+  var first = a.group.urgency === 2, second = b.group.urgency === 2
+  if (first !== second) return first ? -1 : 1
+  return first ? b.arrival - a.arrival || a.index - b.index : a.arrival - b.arrival || b.index - a.index
+}
+
+function selectStackEntries(entries, limit) {
   var take = Math.max(limit, entries.filter(function(e) { return e.tier === 0 && e.shown }).length)
   var visible = [], waiting = [], dropped = []
   var ready = entries.filter(function(e) { return !e.held })
@@ -635,15 +650,11 @@ function planStack(groups, options) {
     else dropped.push(e.group)
   })
   entries.forEach(function(e) { if (e.held) waiting.push(e) })
-  // Queue order, the order they show in: criticals newest first, then the
-  // others oldest first (a card just sent back waits in its arrival turn too).
-  function waitOrder(a, b) {
-    var first = a.group.urgency === 2, second = b.group.urgency === 2
-    if (first !== second) return first ? -1 : 1
-    return first ? b.arrival - a.arrival || a.index - b.index : a.arrival - b.arrival || b.index - a.index
-  }
   waiting.sort(waitOrder)
+  return {visible: visible, waiting: waiting, dropped: dropped}
+}
 
+function trimWaiting(waiting, o, arrivalOf) {
   var now = o.now === undefined ? Date.now() : Number(o.now)
   var maxWait = o.maxWait === undefined ? Infinity : Math.max(0, Number(o.maxWait))
   var started = o.waitingSince || {}
@@ -651,20 +662,6 @@ function planStack(groups, options) {
     var value = Number(started[key])
     return started[key] !== undefined && isFinite(value) ? value : now
   }
-  var aged = []
-  waiting.forEach(function(e) {
-    if (e.group.urgency === 2) return
-    e.group.keys.forEach(function(key) { if (now - startOf(key) >= maxWait) aged.push(key) })
-  })
-  function withoutKeys(gone) {
-    return waiting.filter(function(e) {
-      e.group.keys = e.group.keys.filter(function(key) { return gone.indexOf(key) < 0 })
-      if (e.group.keys.length && e.group.keys.indexOf(e.group.key) < 0) e.group.key = e.group.keys[0]
-      return e.group.keys.length > 0
-    })
-  }
-  if (aged.length) waiting = withoutKeys(aged)
-
   var evicted = []
   var queueLimit = o.queueLimit === undefined ? Infinity : Math.max(0, Number(o.queueLimit))
   var rows = []
@@ -674,7 +671,11 @@ function planStack(groups, options) {
   if (rows.length > queueLimit) {
     rows.sort(function(a, b) { return (a.critical ? 1 : 0) - (b.critical ? 1 : 0) || a.arrival - b.arrival })
     evicted = rows.slice(0, rows.length - queueLimit).map(function(row) { return row.key })
-    waiting = withoutKeys(evicted)
+    waiting = waiting.filter(function(e) {
+      e.group.keys = e.group.keys.filter(function(key) { return evicted.indexOf(key) < 0 })
+      if (e.group.keys.length && e.group.keys.indexOf(e.group.key) < 0) e.group.key = e.group.keys[0]
+      return e.group.keys.length > 0
+    })
   }
   var waitingSince = {}, nextAging = Infinity
   waiting.forEach(function(e) {
@@ -683,7 +684,21 @@ function planStack(groups, options) {
       if (e.group.urgency !== 2) nextAging = Math.min(nextAging, waitingSince[key] + maxWait)
     })
   })
+  return {waiting: waiting, evicted: evicted, waitingSince: waitingSince, nextAging: isFinite(nextAging) ? nextAging : 0}
+}
 
+function planStack(groups, options) {
+  var o = options || {}
+  var limit = Math.max(1, Math.floor(Number(o.limit)) || 1)
+  var arrivals = o.arrivals || {}
+  function arrivalOf(key) {
+    var value = arrivals[key] !== undefined ? Number(arrivals[key]) : Number(String(key).split("-")[0])
+    return isFinite(value) ? value : 0
+  }
+  var entries = stackEntries(groups, o, arrivalOf).sort(stackOrder)
+  var selected = selectStackEntries(entries, limit)
+  var visible = selected.visible
+  var queue = trimWaiting(selected.waiting, o, arrivalOf)
   var top = Number(o.top) || 0, bottom = Number(o.bottom) || 0, seq = Number(o.seq) || 0
   var fresh = [], promoted = []
   visible.forEach(function(e) {
@@ -696,7 +711,7 @@ function planStack(groups, options) {
   fresh.forEach(function(e) { e.rank = ++top })
   // In queue order: the next in line joins right under the stack, so a newer
   // critical sits above an older one and criticals above the other cards.
-  promoted.sort(function(a, b) { return waitOrder(a, b) })
+  promoted.sort(waitOrder)
   promoted.forEach(function(e) { e.rank = --bottom })
   fresh.concat(promoted).forEach(function(e) { if (!e.shown || e.since === null) e.since = ++seq })
   visible.forEach(function(e) { if (e.since === null) e.since = ++seq })
@@ -706,12 +721,11 @@ function planStack(groups, options) {
     ranks: visible.map(function(e) { return e.rank }),
     since: visible.map(function(e) { return e.since }),
     seq: seq,
-    waiting: waiting.map(function(e) { return e.group }),
-    dropped: dropped,
-    evicted: evicted,
-    aged: aged,
-    waitingSince: waitingSince,
-    nextAging: isFinite(nextAging) ? nextAging : 0,
+    waiting: queue.waiting.map(function(e) { return e.group }),
+    dropped: selected.dropped,
+    evicted: queue.evicted,
+    waitingSince: queue.waitingSince,
+    nextAging: queue.nextAging,
     top: top,
     bottom: bottom
   }
@@ -828,6 +842,7 @@ if (typeof module !== "undefined") {
     persistablePopup: persistablePopup,
     parsePopupFiles: parsePopupFiles,
     popupExpired: popupExpired,
+    waitingExpired: waitingExpired,
     planStack: planStack,
     heldArrivals: heldArrivals,
     popupPlacement: popupPlacement
