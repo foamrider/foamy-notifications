@@ -279,10 +279,11 @@ test('live-source and compositor backlogs reject new native objects without exte
   const s=fixture()
   s.liveRefs=Object.fromEntries(Array.from({length:256},(_,i)=>[i+1,{}]))
   s.pendingNotifications=Array(100).fill({})
+  s.deliveryReady=true
   s.preferences={suppressFullscreen:true,monitor:'focused'}
   const errors=[]
   s.rejectNotification=(n,message)=>{n.tracked=false;errors.push(message)}
-  load(s,'handleNotification'); load(s,'receiveNotification')
+  load(s,'needsMonitorContext'); load(s,'handleNotification'); load(s,'receiveNotification')
   const live={id:300,summary:'normal',tracked:false}
   s.handleNotification(live)
   assert.equal(live.tracked,false)

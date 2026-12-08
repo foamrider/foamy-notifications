@@ -143,6 +143,8 @@ Item {
   }
 
   property var preferences: Preferences.defaults()
+  property bool configLoadFinished: false
+  readonly property bool deliveryReady: configLoadFinished && !settingsLoading
   property string configError: ""
   property string lastError: ""
   // The bundled native helper, bin/<arch>/foamy-notifications-helper (foamy-kit FoamyNative).
@@ -189,8 +191,12 @@ Item {
         service.centerEnabled = JSON.stringify(layout).indexOf('"foamy.notification-center"') >= 0
       } else
         console.warn("foamy.notifications configuration:", parsed.error)
+      service.configLoadFinished = true
     }
-    onLoadFailed: service.configError = "Cannot read notification settings; using last valid settings"
+    onLoadFailed: {
+      service.configError = "Cannot read notification settings; using last valid settings"
+      service.configLoadFinished = true
+    }
   }
   onPreferencesChanged: {
     resetFit()
@@ -544,12 +550,12 @@ Item {
   }
 
   function receiveDetachedSnapshot(snapshot) {
-    if (!preferences.suppressFullscreen && preferences.monitor !== "pointer") {
+    if (deliveryReady && !needsMonitorContext()) {
       handleDetachedSnapshot(snapshot, false)
       return
     }
     if (pendingNotifications.length >= 100) {
-      reportPersistenceError("Notification monitor-context backlog is full")
+      reportPersistenceError("Notification delivery backlog is full")
       return
     }
     pendingNotifications = pendingNotifications.concat([
@@ -2039,8 +2045,15 @@ Item {
 
   // Popup files restored at startup: every queued card plus the visible ones.
   readonly property int restoreLimit: 200
+  // The store can finish reading before either policy file. Keep its single
+  // bounded reply until waiting cards can be placed with the saved policies.
+  property string pendingPopupRestore: ""
 
   function restorePopups(raw) {
+    if (!deliveryReady) {
+      pendingPopupRestore = raw
+      return
+    }
     var entries = NotificationLogic.parsePopupFiles(raw, NotificationUrgency.Normal)
     var now = Date.now()
     var live = [], waiting = {}
@@ -2510,27 +2523,56 @@ Item {
       }
       service.detachRawNotification(notification)
     })
-    if (!preferences.suppressFullscreen && preferences.monitor !== "pointer") {
+    if (deliveryReady && !needsMonitorContext()) {
       handleNotification(notification)
       return
     }
     notification.tracked = true
-    // Retain live objects only briefly while the compositor snapshot is in flight.
+    // The same bounded queue waits for startup settings and compositor context.
     if (pendingNotifications.length >= 100) {
-      rejectNotification(notification, "Notification monitor-context backlog is full")
+      rejectNotification(notification, "Notification delivery backlog is full")
       return
     }
-    pendingNotifications = pendingNotifications.concat([
-      {
-        notification: notification
-      }
-    ])
+    var job = {
+      notification: notification
+    }
+    pendingNotifications = pendingNotifications.concat([job])
+    notification.closed.connect(function () {
+      // Preserve the final text for history if the sender withdraws before delivery.
+      if (service.pendingNotifications.indexOf(job) < 0)
+        return
+      if (NotificationLogic.notificationWithinLimits(notification)) {
+        job.snapshot = service.snapshotOf(notification)
+        job.snapshot.actionsJson = "[]"
+        job.historyOnly = true
+      } else
+        service.reportPersistenceError("Notification update exceeds sender limits")
+      job.notification = null
+    })
     refreshContext()
   }
 
+  function needsMonitorContext() {
+    return preferences.suppressFullscreen || preferences.monitor === "pointer"
+  }
+
+  onDeliveryReadyChanged: {
+    if (deliveryReady) {
+      if (pendingPopupRestore) {
+        restorePopups(pendingPopupRestore)
+        pendingPopupRestore = ""
+      }
+      refreshContext()
+    }
+  }
+
   function refreshContext() {
-    if (preferences.suppressFullscreen || preferences.monitor === "pointer")
+    if (!deliveryReady)
+      return
+    if (needsMonitorContext())
       contextRefresh.restart()
+    else if (pendingNotifications.length)
+      deliverPending()
   }
 
   Timer {
@@ -2589,8 +2631,8 @@ Item {
     for (var i = 0; i < pending.length; i++) {
       try {
         if (pending[i].snapshot)
-          service.handleDetachedSnapshot(pending[i].snapshot, false)
-        else
+          service.handleDetachedSnapshot(pending[i].snapshot, pending[i].historyOnly === true)
+        else if (pending[i].notification)
           service.handleNotification(pending[i].notification)
       } catch (e) {
         console.warn("foamy.notifications: sender closed before delivery")
