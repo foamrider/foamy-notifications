@@ -78,6 +78,12 @@ Item {
   // Primitive snapshots only; live QObjects stay in liveRefs until explicitly closed.
   property var retainedHistory: ({})
 
+  // Only live native notifications own these records. A newly loaded service
+  // starts a different revision sequence, including a Loader reload in the same shell.
+  readonly property string actionEpoch: Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + "-" + Math.random().toString(36).slice(2)
+  property double actionSequence: 0
+  property var centerSources: ({})
+
   // PersistentProperties handles in-process QML reloads. The on-disk
   // state.json (settingsPath) is the cross-restart backstop — its `dnd` key
   // is hydrated into persisted.doNotDisturb on startup and written back via
@@ -355,7 +361,7 @@ Item {
     var row = Object.assign({}, group)
     var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
-    busy[row.key] = true
+    busy[row.key] = keys.length > 1 ? keys : true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
@@ -494,6 +500,10 @@ Item {
     var originalId = notification.id
     var key = liveRefs[originalId] === notification ? liveKeys[originalId] : ""
     var snapshot = key ? NotificationLogic.replacementSnapshot(notification, originalId, Number(key.split("-")[0])) : snapshotOf(notification)
+    var timestamp = timestampForReplacement(snapshot)
+    var separate = timestamp !== snapshot.timestamp
+    snapshot.timestamp = timestamp
+    invalidateReplacementWrite(NotificationLogic.imageStem(snapshot))
     snapshot.actionsJson = "[]"
     // Replacement hints are cached until their own property signal fires. Finish
     // copying the group's remaining changes into primitives before deferred delivery;
@@ -530,11 +540,16 @@ Item {
     }
     // The first popup insert may already be deferred; update it after that insert.
     Qt.callLater(function () {
+      if (separate) {
+        service.handleDetachedSnapshot(snapshot, historyOnly)
+        return
+      }
       if (service.handledKeys[key])
         return
       for (var i = 0; i < popupModel.count; i++) {
         if (NotificationLogic.imageStem(popupModel.get(i)) !== key)
           continue
+        popupModel.setProperty(i, "actionRevision", "")
         var roles = NotificationLogic.popupRoles()
         for (var r = 0; r < roles.length; r++)
           popupModel.setProperty(i, roles[r], snapshot[roles[r]])
@@ -596,11 +611,14 @@ Item {
     // captured for the popup card.
     notification.tracked = true
     var snapshot = snapshotOf(notification)
+    snapshot.timestamp = timestampForReplacement(snapshot)
     var previousKey = liveKeys[snapshot.originalId]
     if (previousKey)
       dropRetained(previousKey)
     liveRefs[snapshot.originalId] = notification
     liveKeys[snapshot.originalId] = NotificationLogic.imageStem(snapshot)
+    centerSnapshot(notification, snapshot)
+    var refresh = watchForUpdates(notification, snapshot)
     // True while the first popup insert below waits for the end of this event
     // loop turn: until it runs, an update has no row to go to.
     var insertPending = false
@@ -622,7 +640,7 @@ Item {
       else if (insertPending)
         updated = NotificationLogic.replacementSnapshot(notification, snapshot.originalId, snapshot.timestamp)
       else
-        service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+        refresh()
       if (updated && NotificationLogic.popupRowChanged(snapshot, updated)) {
         Object.assign(snapshot, updated)
         service.persistPopupFile(snapshot)
@@ -661,6 +679,7 @@ Item {
         writeSilenced(notification, snapshot)
         return
       }
+      dropRetained(liveKeys[snapshot.originalId])
       delete liveRefs[snapshot.originalId]
       delete liveKeys[snapshot.originalId]
       notification.tracked = false
@@ -669,7 +688,6 @@ Item {
 
     // A full persistence queue only costs restart survival; the popup still shows.
     persistPopupFile(snapshot)
-    watchForUpdates(notification, snapshot)
     // Qt.callLater avoids "QV4::Object::insertMember" crashes when a
     // Repeater is mid-incubation while we mutate its model.
     insertPending = true
@@ -681,7 +699,7 @@ Item {
       // An update that arrived while the insert was deferred found no row to
       // write to, and a property that already changed will not change again.
       // Reading the object once the row exists catches up on it.
-      service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+      refresh()
       service.scheduleRebuild()
     })
   }
@@ -692,7 +710,10 @@ Item {
   // object without a second onNotification — releasing on a stale snapshot
   // would drop it. Each catch-up write reuses the original file identity.
   function writeSilenced(notification, written) {
+    var writtenKey = NotificationLogic.imageStem(written)
     writeHistoryFile(written, function (ok) {
+      if (service.liveRefs[written.originalId] === notification && service.liveKeys[written.originalId] !== writtenKey)
+        return
       // A rejected/cancelled job is terminal; never enqueue a catch-up retry on overload.
       if (!ok) {
         service.releaseSilenced(notification, written.originalId)
@@ -704,18 +725,18 @@ Item {
           service.rejectNotification(notification, "Notification update exceeds sender limits")
           return
         }
-        updated = NotificationLogic.replacementSnapshot(notification, written.originalId, written.timestamp)
+        if (service.liveRefs[written.originalId] !== notification)
+          return
+        updated = service.centerSnapshot(notification, NotificationLogic.replacementSnapshot(notification, written.originalId, written.timestamp))
       } catch (e) {
         // Torn down by the server while the write was queued.
       }
-      if (updated && NotificationLogic.popupRowChanged(written, updated)) {
+      if (updated && (written.actionRevision !== updated.actionRevision || NotificationLogic.popupRowChanged(written, updated))) {
         service.writeSilenced(notification, updated)
         return
       }
-      if (service.retainHistoryAction(written, notification)) {
-        service.watchForUpdates(notification, written)
+      if (service.retainHistoryAction(written, notification))
         return
-      }
       service.releaseSilenced(notification, written.originalId)
     })
   }
@@ -768,25 +789,105 @@ Item {
   // object — deliberately, since the object itself must stay out of the model
   // — so nothing reaches the screen until we copy it again.
   function watchForUpdates(notification, snapshot) {
+    var separated = false
     function refresh() {
-      service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+      const firstWrite = separated
+      separated = false
+      const key = NotificationLogic.imageStem(snapshot)
+      service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp, firstWrite)
+      const write = service.replacementWrites[key]
+      if (write && !write.queued && !write.pending && service.liveRefs[snapshot.originalId] === notification)
+        write.observers.forEach(notify => notify(false))
     }
     // The server writes an update one property at a time and signals each
     // one. Refresh once, after the last: the sender limits then judge the
     // whole update, so a refused one leaves no part of it on the card or on
     // disk. Qt.callLater runs the same function once per event loop turn.
     function refreshAfterUpdate() {
+      if (service.liveRefs[snapshot.originalId] !== notification)
+        return
+      const key = service.liveKeys[snapshot.originalId]
+      const timestamp = service.timestampForReplacement(snapshot)
+      if (timestamp !== snapshot.timestamp) {
+        separated = true
+        snapshot.timestamp = timestamp
+        service.separateHandlingReplacement(snapshot, key)
+      }
+      delete service.centerSources[key]
+      service.centerActionsChanged()
+      service.invalidateReplacementWrite(service.liveKeys[snapshot.originalId])
       Qt.callLater(refresh)
     }
 
+    // Quickshell also updates the text on existing NotificationAction objects.
+    var watched = new WeakSet()
+    function watchLabels() {
+      var actions = notification.actions
+      if (actions.length > 32)
+        return
+      for (let j = 0; j < actions.length; j++) {
+        const action = actions[j]
+        if (!watched.has(action)) {
+          watched.add(action)
+          action.textChanged.connect(refreshAfterUpdate)
+        }
+      }
+    }
+    watchLabels()
+    notification.actionsChanged.connect(watchLabels)
     for (var i = 0; i < updateSignals.length; i++) {
       var signal = notification[updateSignals[i]]
       if (signal && typeof signal.connect === "function")
         signal.connect(refreshAfterUpdate)
     }
+    return refresh
   }
 
-  function refreshPopup(notification, originalId, timestamp) {
+  // A queued forget owns its keys through the helper's durable journal write.
+  function timestampForReplacement(snapshot) {
+    const key = NotificationLogic.imageStem(snapshot)
+    function owns(job, candidate) {
+      return job?.forgetKeys?.includes(candidate)
+    }
+    if (!owns(runningJob, key) && !popupFileQueue.some(job => owns(job, key)))
+      return snapshot.timestamp
+    const id = snapshot.originalId
+    let timestamp = Math.max(actionNow(), snapshot.timestamp + 1)
+    let next = timestamp + "-" + id
+    while (handledKeys[next] || liveKeys[id] === next || replacementWrites[next] || owns(runningJob, next) || popupFileQueue.some(job => owns(job, next))) {
+      timestamp++
+      next = timestamp + "-" + id
+    }
+    // Groups may overlap while an older action is still in the queue.
+    function wait(job) {
+      if (owns(job, key) && job.waitForWrite)
+        job.waitForWrite(next)
+    }
+    wait(runningJob)
+    popupFileQueue.forEach(wait)
+    return timestamp
+  }
+
+  function separateHandlingReplacement(snapshot, oldKey) {
+    const id = snapshot.originalId
+    const key = NotificationLogic.imageStem(snapshot)
+    liveKeys[id] = key
+    for (let i = 0; i < popupModel.count; i++) {
+      const row = popupModel.get(i)
+      if (NotificationLogic.imageStem(row) !== oldKey)
+        continue
+      forgetNormalizedImages(row)
+      popupQueue.retire(oldKey)
+      popupModel.setProperty(i, "timestamp", snapshot.timestamp)
+      return
+    }
+    // A silenced notification can receive the click before its first write
+    // acknowledges. Its replacement still belongs in history.
+    retainedHistory[key] = Object.assign({}, snapshot)
+    delete retainedHistory[oldKey]
+  }
+
+  function refreshPopup(notification, originalId, timestamp, firstWrite) {
     if (service.liveRefs[originalId] === notification && NotificationLogic.hasRawImage(notification)) {
       detachRawNotification(notification)
       return
@@ -810,13 +911,17 @@ Item {
       return
     }
 
+    centerSnapshot(notification, updated)
     var roles = NotificationLogic.popupRoles()
     for (var i = 0; i < popupModel.count; i++) {
       var row = popupModel.get(i)
       if (!row || row.originalId !== originalId || row.timestamp !== timestamp)
         continue
-      if (!NotificationLogic.popupRowChanged(row, updated))
+      if (firstWrite)
+        delete retainedHistory[NotificationLogic.imageStem(updated)]
+      if (!firstWrite && !replacementWrites[NotificationLogic.imageStem(updated)] && row.actionRevision === updated.actionRevision && !NotificationLogic.popupRowChanged(row, updated))
         return
+      popupModel.setProperty(i, "actionRevision", updated.actionRevision)
       for (var r = 0; r < roles.length; r++)
         popupModel.setProperty(i, roles[r], updated[roles[r]])
       // The file name is the timestamp and id this popup was persisted under,
@@ -828,7 +933,12 @@ Item {
       return
     }
     var key = String(timestamp) + "-" + String(originalId)
-    if (retainedHistory[key] && NotificationLogic.popupRowChanged(retainedHistory[key], updated)) {
+    if (firstWrite) {
+      delete retainedHistory[key]
+      writeSilenced(notification, updated)
+      return
+    }
+    if (retainedHistory[key] && (replacementWrites[key] || retainedHistory[key].actionRevision !== updated.actionRevision || NotificationLogic.popupRowChanged(retainedHistory[key], updated))) {
       retainedHistory[key] = updated
       writeHistoryFile(updated)
     }
@@ -869,9 +979,7 @@ Item {
     var row = retainedHistory[key] || {
       originalId: Number(key.split("-")[1])
     }
-    if (retainedHistory[key])
-      centerActionsChanged()
-    delete retainedHistory[key]
+    dropRetained(key)
     if (liveKeys[row.originalId] !== key)
       return
     var ref = liveRefs[row.originalId]
@@ -887,8 +995,9 @@ Item {
 
   // Forget a retained live action and tell the center when the set changed.
   function dropRetained(key) {
-    if (!retainedHistory[key])
+    if (!retainedHistory[key] && !centerSources[key])
       return
+    delete centerSources[key]
     delete retainedHistory[key]
     centerActionsChanged()
   }
@@ -985,7 +1094,7 @@ Item {
     var row = Object.assign({}, group)
     var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
-    busy[row.key] = true
+    busy[row.key] = keys.length > 1 ? keys : true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
@@ -1004,7 +1113,7 @@ Item {
     // may meanwhile belong to a fresh notification — resolving liveRefs by
     // id would dismiss that unrelated notification at the server.
     var restored = isRestoredRow(entry)
-    var ref = !restored && originalId >= 0 ? liveRefs[originalId] : null
+    var ref = !restored && originalId >= 0 && liveKeys[originalId] === NotificationLogic.imageStem(entry) ? liveRefs[originalId] : null
     // The popup is leaving the screen — for any reason — so its file must not
     // survive to the next shell restart. It becomes the newest history entry
     // instead. Rows that never had a file (a history replay, the empty-history
@@ -1061,178 +1170,126 @@ Item {
     return false
   }
 
-  function invokeCenterDefault(key) {
-    if (!/^[0-9]+-[0-9]+$/.test(key))
-      return "invalid"
-    if (busyKeys[key])
-      return "busy"
-    // The center may use live actions only within centerActionLifetime of
-    // arrival, a card still on screen included (centerRow, centerActions).
-    if (!(actionNow() - Number(key.split("-")[0]) < centerActionLifetime))
-      return "unavailable"
-    // Resolve only current live rows by full identity; archived IDs can be reused.
-    for (var i = 0; i < popupModel.count; i++) {
-      var row = Object.assign({}, popupModel.get(i))
-      if (NotificationLogic.imageStem(row) !== key || isRestoredRow(row))
-        continue
-      // Only the current native identity may delegate its command. Restored
-      // and archived command vectors never cross the center's click boundary.
-      var ref = liveKeys[row.originalId] === key ? liveRefs[row.originalId] : null
-      const argv = ref && ref.tracked ? NotificationLogic.parseExecArgv(row.execArgv) : null
-      if (argv) {
-        row.key = key
-        const busy = Object.assign({}, busyKeys)
-        busy[key] = true
-        busyKeys = busy
-        commitHandled(row, [key], function () {
-          Util.execArgv(argv)
-        })
-        return "invoked"
-      }
-      row.key = key
-      if (siteRowFocus(row, key))
-        return "invoked"
-      if (!invokeLiveAction(row, "default"))
-        return "unavailable"
-      const busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      // Use normal handling to remove the popup and its persisted copy as well.
-      commitHandled(row, [key])
-      return "invoked"
-    }
-    var retained = centerRow(key)
-    if (!retained)
-      return "unavailable"
-    retained.key = key
-    // A retained click command came from this live notification, not a file.
-    var retainedArgv = NotificationLogic.parseExecArgv(retained.execArgv)
-    if (retainedArgv) {
-      var busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      commitHandled(retained, [key], function () {
-        Util.execArgv(retainedArgv)
-      })
-      return "invoked"
-    }
-    if (siteRowFocus(retained, key))
-      return "invoked"
-    if (invokeLiveAction(retained, "default")) {
-      var busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      commitHandled(retained, [key])
-      return "invoked"
-    }
-    return "unavailable"
-  }
-
-  // The center's click on a browser notification that names its site: the
-  // site's app window (focusSiteWindow), else what a popup click does
-  // (activateSender): the sender's live callback, else the helper's app
-  // focus. The center has its answer ("invoked") already; Foamy reports
-  // `handled`, or clears busy (with the popup's error) so the row can be
-  // clicked again.
-  function siteRowFocus(row, key) {
-    if (!siteFocusCandidate(row))
+  // Take the callback objects as well as their display data. A replacement can
+  // keep the same identifiers, labels and argv while changing the native owner.
+  function centerSourceMatches(source, notification, row) {
+    if (!source || source.owner !== notification || NotificationLogic.popupRowChanged(source.row, row))
       return false
-    // Busy first: every completion below clears it, and must not be overwritten.
-    var busy = Object.assign({}, busyKeys)
-    busy[key] = true
-    busyKeys = busy
-    focusSiteWindow(row, function () {
-      service.commitHandled(row, [key])
-    }, function () {
-      service.activateSender(row, [key], "default")
+    var actions = notification.actions
+    return actions.length === source.callbacks.length && source.callbacks.every(function (callback, index) {
+      return callback === actions[index]
     })
-    return true
   }
 
-  // The center's view of a notification's actions: a current popup with its
-  // tracked native identity, or a retained one, and only within
-  // centerActionLifetime of its arrival. Restored and archived rows never
-  // qualify. A copy, so the caller can add `key`.
-  function centerRow(key) {
-    if (!/^[0-9]+-[0-9]+$/.test(key) || !(actionNow() - Number(key.split("-")[0]) < centerActionLifetime))
-      return null
-    for (var i = 0; i < popupModel.count; i++) {
-      var row = popupModel.get(i)
-      if (NotificationLogic.imageStem(row) !== key)
-        continue
-      if (isRestoredRow(row) || liveKeys[row.originalId] !== key)
-        return null
-      var ref = liveRefs[row.originalId]
-      return ref && ref.tracked ? Object.assign({}, row) : null
-    }
-    var retained = retainedHistory[key]
-    if (!retained || liveKeys[retained.originalId] !== key)
-      return null
-    var live = liveRefs[retained.originalId]
-    return live && live.tracked ? Object.assign({}, retained) : null
+  function centerSnapshot(notification, row) {
+    var key = NotificationLogic.imageStem(row)
+    var source = centerSources[key]
+    if (!centerSourceMatches(source, notification, row)) {
+      const actionable = row.execArgv || row.execActions || notification.actions.length || siteFocusCandidate(row)
+      row.actionRevision = actionable ? actionEpoch + "." + (++actionSequence).toString(36) : ""
+      source = {
+        owner: notification,
+        callbacks: Array.from(notification.actions),
+        row: Object.assign({}, row)
+      }
+      centerSources[key] = source
+      centerActionsChanged()
+    } else
+      row.actionRevision = source.row.actionRevision
+    return row
   }
 
-  // The buttons a card draws, minus what only the card can do (codes, links):
-  // --action buttons, then the sender's actions (settings last).
+  // Check the native source at dispatch, even before a grouped change has
+  // signalled every property or the deferred refresh has copied the new row.
+  function centerActionStatus(key, revision) {
+    if (!/^[0-9]{1,16}-[0-9]{1,10}$/.test(key) || typeof revision !== "string" || revision.length > 128 || /[^A-Za-z0-9._-]/.test(revision))
+      return "invalid"
+    var id = Number(key.split("-")[1])
+    var ref = liveRefs[id]
+    if (handledKeys[key] || liveKeys[id] !== key || !ref || !ref.tracked || !(actionNow() - Number(key.split("-")[0]) < centerActionLifetime))
+      return revision ? "stale" : "unavailable"
+    var source = centerSources[key]
+    if (!source || !NotificationLogic.notificationWithinLimits(ref) || NotificationLogic.hasRawImage(ref) || !centerSourceMatches(source, ref, NotificationLogic.replacementSnapshot(ref, id, source.row.timestamp)))
+      return "stale"
+    if (!revision)
+      return source.row.actionRevision ? "stale" : "unavailable"
+    return source.row.actionRevision === revision ? "" : "stale"
+  }
+
+  // The buttons a card draws, minus what only the card can do (codes, links).
   function centerButtons(row) {
     return NotificationLogic.deeds(row, null).filter(function (deed) {
       return deed.kind === "exec" || deed.kind === "action"
     })
   }
 
-  // `centerActions`: { key: [label, …] } for every notification whose buttons
-  // the center may still press.
+  // Each active group owns all of its member keys until its own operation settles.
+  function centerActionBusy(key) {
+    return !!busyKeys[key] || Object.values(busyKeys).some(owner => Array.isArray(owner) && owner.includes(key))
+  }
+
   function centerActionList() {
     expireCenterActions()
     var out = {}
-    var keys = []
-    for (var i = 0; i < popupModel.count; i++)
-      keys.push(NotificationLogic.imageStem(popupModel.get(i)))
-    keys = keys.concat(Object.keys(retainedHistory))
-    for (var k = 0; k < keys.length; k++) {
-      var key = keys[k]
-      if (out[key] || busyKeys[key] || handledKeys[key])
+    var now = actionNow()
+    for (const key in centerSources) {
+      const row = centerSources[key].row
+      if (!row.actionRevision || centerActionBusy(key) || handledKeys[key] || !(now - row.timestamp < centerActionLifetime))
         continue
-      var row = centerRow(key)
-      var buttons = row ? centerButtons(row) : []
-      if (buttons.length)
-        out[key] = buttons.map(function (deed) {
+      out[key] = {
+        revision: row.actionRevision,
+        labels: centerButtons(row).map(function (deed) {
           return String(deed.text).slice(0, 80)
         })
+      }
     }
     return out
   }
 
-  // A center button: its index in `centerActions`. Runs like the card's button,
-  // with handling persisted before a command launches.
-  function invokeCenterAction(key, index) {
-    if (!/^[0-9]+-[0-9]+$/.test(key) || !/^[0-9]{1,2}$/.test(index))
+  function invokeCenterDefault(key, revision) {
+    return invokeCenterAction(key, null, revision)
+  }
+
+  function invokeCenterAction(key, index, revision) {
+    if (index !== null && (!/^[0-9]{1,2}$/.test(index) || !revision))
       return "invalid"
-    if (busyKeys[key])
+    var status = centerActionStatus(key, revision)
+    if (status)
+      return status === "unavailable" && centerActionBusy(key) ? "busy" : status
+    if (centerActionBusy(key))
       return "busy"
-    var row = centerRow(key)
-    var deed = row ? centerButtons(row)[Number(index)] : null
-    if (!deed)
-      return "unavailable"
+    var row = Object.assign({}, centerSources[key].row)
     row.key = key
-    if (deed.kind === "exec") {
-      const actions = NotificationLogic.parseExecActions(row.execActions)
-      const argv = actions && actions[Number(deed.value)] ? actions[Number(deed.value)].argv : null
-      if (!argv)
-        return "unavailable"
-      const busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      commitHandled(row, [key], function () {
-        Util.execArgv(argv)
-      })
-      return "invoked"
-    }
-    if (!invokeLiveAction(row, deed.value))
+    var deed = index === null ? null : centerButtons(row)[Number(index)]
+    if (index !== null && !deed)
       return "unavailable"
-    var busyAction = Object.assign({}, busyKeys)
-    busyAction[key] = true
-    busyKeys = busyAction
+    var argv = index === null ? NotificationLogic.parseExecArgv(row.execArgv) : null
+    if (deed && deed.kind === "exec")
+      argv = NotificationLogic.parseExecActions(row.execActions)[Number(deed.value)].argv
+    var busy = Object.assign({}, busyKeys)
+    busy[key] = true
+    busyKeys = busy
+    if (argv) {
+      return commitHandled(row, [key], function () {
+        Util.execArgv(argv)
+      }) ? "invoked" : "failed"
+    }
+    function stillCurrent() {
+      if (!service.centerActionStatus(key, revision))
+        return true
+      service.finishAction(key, "")
+      return false
+    }
+    if (!deed && focusSiteWindow(row, function () {
+      service.commitHandled(row, [key])
+    }, function () {
+      service.activateSender(row, [key], "default", stillCurrent)
+    }, stillCurrent))
+      return "invoked"
+    if (!invokeLiveAction(row, deed ? deed.value : "default")) {
+      finishAction(key, "")
+      return "unavailable"
+    }
     commitHandled(row, [key])
     return "invoked"
   }
@@ -1246,7 +1303,7 @@ Item {
     })
   }
 
-  // The center re-reads `centerActions` when told; one poke per batch.
+  // The center re-reads `centerActionsV2` when told; one poke per batch.
   property bool centerActionsPoke: false
   function centerActionsChanged() {
     if (!centerEnabled || centerActionsPoke)
@@ -1279,7 +1336,7 @@ Item {
     var row = Object.assign({}, group)
     var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
-    busy[row.key] = true
+    busy[row.key] = keys.length > 1 ? keys : true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
@@ -1301,7 +1358,7 @@ Item {
   }
 
   // The sender's own action, else app focus. activateGroup has set the card busy.
-  function activateSender(row, keys, identifier) {
+  function activateSender(row, keys, identifier, stillCurrent) {
     var invoked = invokeLiveAction(row, identifier)
     if (invoked)
       commitHandled(row, keys)
@@ -1312,6 +1369,8 @@ Item {
         body: row.body,
         mappings: preferences.browserMappings
       }, function (ok, out, reason) {
+        if (stillCurrent && !stillCurrent())
+          return
         if (ok && String(out).trim() === "none") {
           // A sender without a window (a screenshot tool, a script) has nothing to open.
           // The click closes the card like X, so the center still keeps it.
@@ -1322,6 +1381,8 @@ Item {
         else
           // Failed focus must leave both popup persistence and center history retryable.
           service.finishAction(row.key, service.helperUnavailable ? FoamyNative.UNAVAILABLE_TEXT : reason === "browser" ? "Could not identify the window. Configure browserMappings or dismiss this popup." : "Could not focus the sending app. Open it yourself or dismiss this popup.")
+      }, null, false, {
+        stillCurrent: stillCurrent
       })
     } else
       finishAction(row.key, "This action is no longer available.")
@@ -1357,7 +1418,7 @@ Item {
   }
   // Each pattern is one argv entry, never shell text. False (nothing started)
   // for any other sender.
-  function focusSiteWindow(row, onFocused, onMiss) {
+  function focusSiteWindow(row, onFocused, onMiss, stillCurrent) {
     if (!siteFocusCandidate(row))
       return false
     var host = BrowserIdentity.hostname(row)
@@ -1384,6 +1445,8 @@ Item {
         return
       }
       proc.done = function (focused) {
+        if (stillCurrent && !stillCurrent())
+          return
         if (focused)
           onFocused()
         else
@@ -1426,10 +1489,53 @@ Item {
   }
 
   function commitHandled(row, keys, beforeDismiss) {
-    enqueueHelperJob("forget", {
+    // A command may restart the shell. If any of its rows is replaced, wait
+    // for the first write of each replacement as well as the old forget.
+    const waiting = new Map()
+    let forgotten = false
+    function release() {
+      waiting.forEach(function (write, key) {
+        write.observers.delete(written)
+        if (!write.observers.size)
+          delete service.replacementWrites[key]
+      })
+      waiting.clear()
+    }
+    function written(ok) {
+      if (!ok) {
+        release()
+        beforeDismiss = null
+        service.reportPersistenceError("Could not save the replacement notification before launching the action.")
+        return
+      }
+      if (!forgotten || !beforeDismiss || Array.from(waiting.values()).some(write => !write.saved))
+        return
+      const launch = beforeDismiss
+      beforeDismiss = null
+      release()
+      launch()
+    }
+    function waitForWrite(key) {
+      let write = service.replacementWrites[key]
+      if (!write) {
+        write = {
+          version: 0,
+          pending: 0,
+          queued: false,
+          saved: false,
+          observers: new Set()
+        }
+        service.replacementWrites[key] = write
+      }
+      waiting.set(key, write)
+      write.observers.add(written)
+    }
+    return enqueueHelperJob("forget", {
       keys: keys
     }, function (ok) {
       if (!ok) {
+        release()
+        beforeDismiss = null
         service.finishAction(row.key, "Could not remove this notification from history. Try again.")
         return
       }
@@ -1440,13 +1546,23 @@ Item {
       })
       service.pruneHandledKeys()
       service.notifyCenter(keys)
-      if (beforeDismiss)
-        beforeDismiss()
+      forgotten = true
+      written(true)
+      if (waiting.size) {
+        // A withdrawn update can have no writer after its deferred refresh.
+        Qt.callLater(function () {
+          if (Array.from(waiting.values()).some(write => !write.queued && !write.pending))
+            written(false)
+        })
+      }
       service.removeKeys(keys, "handled")
       keys.forEach(function (key) {
         service.releaseHistoryAction(key)
       })
       service.finishAction(row.key, "")
+    }, null, false, {
+      forgetKeys: keys,
+      waitForWrite: beforeDismiss ? waitForWrite : null
     })
   }
 
@@ -1492,6 +1608,11 @@ Item {
     else
       delete errors[key]
     actionErrors = errors
+    // An update received while this key was busy still needs to reach its row.
+    var id = Number(key.split("-")[1])
+    if (!centerSources[key] && liveKeys[id] === key && liveRefs[id] && !handledKeys[key])
+      refreshPopup(liveRefs[id], id, Number(key.split("-")[0]))
+    centerActionsChanged()
     // A busy card kept its slot (planStack pins it); a waiting critical may take it now.
     scheduleRebuild()
   }
@@ -1569,15 +1690,53 @@ Item {
     return true
   }
 
-  function enqueueHelperJob(op, data, done, replaceKey, historyWrite) {
-    return enqueuePopupJob({
+  property var replacementWrites: ({})
+
+  function invalidateReplacementWrite(key) {
+    const write = replacementWrites[key]
+    if (write) {
+      write.version++
+      write.queued = false
+      write.saved = false
+    }
+  }
+
+  function enqueueHelperJob(op, data, done, replaceKey, historyWrite, options) {
+    const write = op === "write" && replacementWrites[replaceKey]
+    if (write) {
+      // An earlier disk acknowledgement cannot release a shell-restarting
+      // command after a later update has been observed or queued.
+      const version = ++write.version
+      write.pending++
+      write.queued = true
+      write.saved = false
+      const previous = done
+      done = function (ok, out, reason) {
+        try {
+          if (previous)
+            previous(ok, out, reason)
+        } finally {
+          write.pending--
+          if (write.version === version) {
+            write.saved = ok
+            write.observers.forEach(notify => notify(ok))
+          } else if (!write.pending && !write.queued && write.observers.size) {
+            Qt.callLater(function () {
+              if (!write.pending && !write.queued)
+                write.observers.forEach(notify => notify(false))
+            })
+          }
+        }
+      }
+    }
+    return enqueuePopupJob(Object.assign({
       op: op,
       payload: JSON.stringify(data || {}),
       done: done || null,
       replaceKey: replaceKey || "",
       historyWrite: !!historyWrite,
       writeKey: op === "write" ? (replaceKey || "") : ""
-    })
+    }, options))
   }
 
   function cancelPendingWrites(keys, historyOnly) {
@@ -1631,6 +1790,10 @@ Item {
     }
     var job = popupFileQueue[0]
     popupFileQueue = popupFileQueue.slice(1)
+    if (job.stillCurrent && !job.stillCurrent()) {
+      runNextPopupFileJob()
+      return
+    }
     job.id = ++nextJobId
     runningJob = job
     runningImageWrite = job.op === "write" && !!job.replaceKey && !job.historyWrite
@@ -1782,7 +1945,7 @@ Item {
         placed.waitingSince = waitingSince[key]
     } else if (shownDeadlines[key] > 0)
       placed.deadline = shownDeadlines[key]
-    var safeSnapshot = Features.redact(placed)
+    var safeSnapshot = Features.redact(placed, centerSources[key]?.row.actionRevision)
     var persistable = NotificationLogic.persistablePopup(safeSnapshot, imagesDir)
     var version = ++nextImageWriteVersion
     var accepted = enqueueHelperJob("write", {
@@ -1882,7 +2045,7 @@ Item {
         done(true)
       return
     }
-    var persistable = NotificationLogic.persistablePopup(Features.redact(entry), imagesDir)
+    var persistable = NotificationLogic.persistablePopup(Features.redact(entry, centerSources[NotificationLogic.imageStem(entry)]?.row.actionRevision), imagesDir)
     return enqueueHelperJob("write", {
       entry: persistable.entry,
       copies: persistable.copies,
@@ -2933,15 +3096,15 @@ Item {
     function setPreference(key: string, valueJson: string): string {
       return service.savePreference(key, valueJson)
     }
-    function invokeDefault(key: string): string {
-      return service.invokeCenterDefault(key)
+    function invokeDefaultV2(key: string, revision: string): string {
+      return service.invokeCenterDefault(key, revision)
     }
     // Labels of the buttons the center may press, by key (JSON); see README.
-    function centerActions(): string {
+    function centerActionsV2(): string {
       return JSON.stringify(service.centerActionList())
     }
-    function invokeCenterAction(key: string, index: string): string {
-      return service.invokeCenterAction(key, index)
+    function invokeCenterActionV2(key: string, index: string, revision: string): string {
+      return service.invokeCenterAction(key, index, revision)
     }
     function releaseHistory(keysCsv: string): string {
       var keys = keysCsv.split(",")
@@ -2956,15 +3119,6 @@ Item {
       if (!/^[0-9]{1,16}$/.test(timestamp))
         return "invalid"
       return service.releaseHistoryBefore(Number(timestamp)) ? "ok" : "busy"
-    }
-    function invokeAction(key: string, identifier: string): string {
-      var group = service.displayGroups.filter(function (g) {
-        return g.key === key
-      })[0]
-      if (!group)
-        return "none"
-      service.activateGroup(group, identifier)
-      return "ok"
     }
     function state(): string {
       return JSON.stringify({

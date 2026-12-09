@@ -56,7 +56,11 @@ test('a browser origin cannot move an offered verification code outside redactio
 })
 test('redaction keeps identity but removes secrets from every persisted string and image hint',()=>{
  const row={timestamp:123,originalId:2,app:'482913',appIcon:'/tmp/482913.png',summary:'Your verification code',body:'482913',execArgv:'["open","482913"]',image:'/tmp/482913.png',actionsJson:'[]'}
- const saved=features.redact(row)
+ row.actionRevision='fixture.1'
+ const saved=features.redact(row,'fixture.1')
+ assert.equal(saved.actionRevision,'fixture.1')
+ assert.equal(features.redact(row,'fixture.2').actionRevision,undefined)
+ assert.equal(features.redact({...row,actionRevision:'482913'}).actionRevision,undefined)
  assert.equal(saved.timestamp,123);assert.equal(saved.originalId,2)
  assert.doesNotMatch(JSON.stringify(saved),/482913/)
  assert.equal(saved.summary,'Verification code')

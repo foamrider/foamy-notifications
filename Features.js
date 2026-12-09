@@ -30,16 +30,20 @@ function offers(row) {
   }
   return found
 }
-function redact(row) {
+function redact(row, liveRevision) {
   var codes = Detect.codes(plain(String(row.summary || "") + " " + String(row.body || "")), true)
   var out = Object.assign({}, row)
   // The origin can push a code outside its keyword window in the stored body.
-  if (!codes.length && !Detect.codes(plain(row.summary) + "\n" + plain(messageBody(row)), true).length) return out
-  // Metadata and image/command paths can repeat the secret: save a placeholder only.
-  for (var key in out) if (typeof out[key] === "string") out[key] = ""
-  out.summary = "Verification code"
-  out.body = "Code hidden from history"
-  out.actionsJson = "[]"
+  if (codes.length || Detect.codes(plain(row.summary) + "\n" + plain(messageBody(row)), true).length) {
+    // Metadata and image/command paths can repeat the secret: save a placeholder only.
+    for (var key in out) if (typeof out[key] === "string") out[key] = ""
+    out.summary = "Verification code"
+    out.body = "Code hidden from history"
+    out.actionsJson = "[]"
+  }
+  // Only the daemon's current revision can bind a persisted row, including a redacted one.
+  if (liveRevision && row.actionRevision === liveRevision) out.actionRevision = liveRevision
+  else delete out.actionRevision
   return out
 }
 function source(row) {

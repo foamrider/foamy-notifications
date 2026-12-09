@@ -198,6 +198,10 @@ try:
     ipc("feature-test", "offer", "code", "760831")
     wait(lambda: "copy 760831" in clipboard.read_text().splitlines(), label="browser code offered")
     assert not any("760831" in p.read_text() for p in files()), "browser code leaked to popup storage"
+    key = state()["groups"][0]["key"]
+    live = json.loads(ipc("foamy.notifications", "centerActionsV2"))[key]
+    popup_file = home / ".local/state/foamy-notifications/popups" / (key + ".json")
+    assert json.loads(popup_file.read_text())["actionRevision"] == live["revision"], "redaction lost the live binding"
     ipc("notifications", "dismissAll")
     wait(lambda: state()["popups"] == 0 and not state()["busy"])
     assert not any("760831" in p.read_text() for p in files()), "browser code leaked to history"

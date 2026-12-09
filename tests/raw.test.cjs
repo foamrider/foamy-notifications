@@ -7,7 +7,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../Service.
 function fixture(rows=[]) {
   const later=[], writes=[], cancelled=[]
   const s=vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"),snoozes:{},NotificationUrgency:{Critical:2},
-    liveRefs:{},liveKeys:{},retainedHistory:{},pendingNotifications:[],busyKeys:{},handledKeys:{},lifetimes:{},
+    runningJob:null,popupFileQueue:[],replacementWrites:{},centerSources:{},liveRefs:{},liveKeys:{},retainedHistory:{},pendingNotifications:[],busyKeys:{},handledKeys:{},lifetimes:{},
     updateSignals:JSON.parse(source.match(/readonly property var updateSignals: (\[[\s\S]*?\])/)[1]),
     preferences:{monitor:'focused',suppressFullscreen:false},doNotDisturb:false,deliveryReady:true,
     Qt:{callLater:fn=>later.push(fn)},snapshotOf:n=>Logic.snapshotOf(n,1000),
@@ -18,7 +18,7 @@ function fixture(rows=[]) {
     reportPersistenceError:message=>writes.push({kind:'error',message}),rejectNotification:n=>{n.tracked=false},
     handleNotification:n=>writes.push({kind:'native',n}), centerActionsChanged(){s.centerChanges++}, centerChanges:0})
   s.service=s
-  for(const name of ['needsMonitorContext','isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
+  for(const name of ['invalidateReplacementWrite','timestampForReplacement','needsMonitorContext','isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
     const start=source.indexOf('  function '+name+'(')
     vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),s)
   }
@@ -143,4 +143,19 @@ test('anchor unescaping stays linear on 16 KiB unclosed tags and never crosses e
   assert.ok(!rendered.includes('<a'),payload.slice(0,12))
   assert.ok(elapsed<50,`Markup.render took ${elapsed.toFixed(1)} ms on 16 KiB unclosed <a tags`)
  }
+})
+
+test('a raw update that detaches during forget saves the replacement under a fresh history key',()=>{
+ const n=notification(),row=Logic.snapshotOf(n,10),{s,flush,writes}=fixture()
+ s.liveRefs[1]=n;s.liveKeys[1]='10-1';s.retainedHistory['10-1']=row;n.tracked=true
+ s.actionNow=()=>10
+ s.runningJob={forgetKeys:['10-1']}
+ s.detachRawNotification(n)
+ s.handledKeys['10-1']=true
+ flush()
+ assert.equal(n.tracked,false)
+ assert.equal(writes.length,1)
+ assert.equal(writes[0].kind,'history')
+ assert.notEqual(Logic.imageStem(writes[0].row),'10-1')
+ assert.equal(writes[0].row.actionsJson,'[]')
 })

@@ -1,22 +1,5 @@
-const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path')
-const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
-function fixture() {
- const jobs=[],events=[]
- const state=vm.createContext({popupFileQueue:[],runNextPopupFileJob(){},busyKeys:{},actionErrors:{},handledKeys:{},liveRefs:{},liveKeys:{},retainedHistory:{},deferredMoves:{},centerEnabled:true,historyLimit:100,centerActionLifetime:86400000,now:1000,pokes:0,helper:'helper',preferences:{browserMappings:[]},console,
-  NotificationLogic:{...require('../NotificationLogic.js')},BrowserIdentity:require('../BrowserIdentity.js'),isRestoredRow:()=>false,
-  omarchyPath:'/omarchy',processes:[],appWindowBrowsers:{vivaldi:true,chromium:true,'google-chrome':true,chrome:true,brave:true,'microsoft-edge':true,msedge:true},
-  siteFocusProcess:{createObject:(parent,props)=>{const proc={...props,done:null,running:false,destroyed:0,destroy(){proc.destroyed++}};state.processes.push(proc);return proc}},
-  Qt:{callLater:f=>f()},
-  enqueueHelperJob:(op,data,done)=>jobs.push({command:op,done:done||null,payload:JSON.stringify(data)}),
-  notifyCenter:()=>events.push('center'),centerActionsChanged(){state.pokes++},removeKeys:()=>events.push('remove'),scheduleRebuild(){},Util:{execArgv:()=>events.push('launch')}})
- state.service=state
- state.actionNow=()=>state.now
- for(const name of ['cancelPendingWrites','retainHistoryAction','releaseHistoryAction','releaseHistoryKeys','releaseHistoryBefore','invokeLiveAction','invokeCenterDefault','centerRow','centerButtons','centerActionList','invokeCenterAction','expireCenterActions','activateGroup','activateSender','siteFocusCandidate','regexLiteral','focusSiteWindow','finishSiteFocus','siteRowFocus','dismissGroup','commitHandled','finishAction','pruneHandledKeys','deleteDeferredArchives','runExecAction']) {
-  const start=source.indexOf(`  function ${name}(`)
-  vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),state)
- }
- return {state,jobs,events,row:{key:'1-1',keys:['1-1'],originalId:1,app:'Test'}}
-}
+const test=require('node:test'),assert=require('node:assert/strict')
+const {fixture,centerFixture,observe,retainedFixture,commandFixture}=require('./action-fixture.cjs')
 test('X removal forgets the duplicate group without invoking any action',()=>{
  const {state,jobs,events,row}=fixture()
  state.preferences.closeButtonRemovesHistory=true
@@ -103,45 +86,25 @@ test('the empty-history message closes without forgetting or focusing anything',
  assert.deepEqual(removed,[{keys:row.keys,reason:'dismiss'},{keys:row.keys,reason:'dismiss'}])
 })
 
-function centerFixture(rows) {
- const f=fixture()
- f.state.popupModel={count:rows.length,get:i=>rows[i]}
- f.state.NotificationLogic.imageStem=row=>`${row.timestamp}-${row.originalId}`
- return f
-}
-test('center invokes only the exact live default action and handles one notification',()=>{
- const {state,jobs,events}=centerFixture([{timestamp:10,originalId:1}])
- state.liveRefs[1]={actions:[{identifier:'default',invoke(){events.push('invoke')}}]}
- assert.equal(state.invokeCenterDefault('9-1'),'unavailable')
- assert.equal(state.invokeCenterDefault('../bad'),'invalid')
+test('a default-only native offer handles exactly its live notification',()=>{
+ const {state,jobs,events,row,ref}=retainedFixture()
+ const token=observe(state,row,ref)
+ assert.deepEqual(plain(state.centerActionList()),{'10-1':{revision:token,labels:[]}})
+ assert.equal(state.invokeCenterDefault('9-1',token),'stale')
+ assert.equal(state.invokeCenterDefault('../bad',token),'invalid')
+ assert.equal(state.invokeCenterDefault('10-1',''),'stale')
  assert.deepEqual(events,[])
- assert.equal(state.invokeCenterDefault('10-1'),'invoked')
- assert.deepEqual(events,['invoke'])
- assert.equal(state.invokeCenterDefault('10-1'),'busy')
+ assert.equal(state.invokeCenterDefault('10-1',token),'invoked')
+ assert.equal(state.invokeCenterDefault('10-1',token),'busy')
  assert.deepEqual(JSON.parse(jobs[0].payload).keys,['10-1'])
  jobs.shift().done(true)
- assert.deepEqual(events,['invoke','center','remove'])
+ assert.deepEqual(events,['invoke','center','remove','closed'])
 })
-test('center does not replay archived commands or restored and expired callbacks',()=>{
- for (const restored of [true,false]) {
-  const {state,jobs,events}=centerFixture([{timestamp:10,originalId:1,execArgv:'["unsafe"]'}])
-  state.isRestoredRow=()=>restored
-  if(restored)state.liveRefs[1]={actions:[{identifier:'default',invoke(){events.push('wrong generation')}}]}
-  assert.equal(state.invokeCenterDefault('10-1'),'unavailable')
-  assert.deepEqual(events,[]);assert.equal(jobs.length,0)
- }
-})
-
-function retainedFixture() {
- const f=centerFixture([]),row={timestamp:10,originalId:1,app:'Vivaldi',transient:false}
- const ref={tracked:true,actions:[{identifier:'default',invoke(){f.events.push('invoke')}}],dismiss(){this.tracked=false;f.events.push('closed')}}
- f.state.liveRefs[1]=ref;f.state.liveKeys[1]='10-1'
- return {...f,row,ref}
-}
 test('history callback survives the popup and is released after successful handling',()=>{
  const {state,row,ref,jobs,events}=retainedFixture()
+ const token=observe(state,row,ref)
  assert.equal(state.retainHistoryAction(row,ref),true)
- assert.equal(state.invokeCenterDefault('10-1'),'invoked')
+ assert.equal(state.invokeCenterDefault('10-1',token),'invoked')
  assert.deepEqual(events,['invoke'])
  jobs.shift().done(true)
  assert.deepEqual(events,['invoke','center','remove','closed'])
@@ -172,24 +135,15 @@ test('stock-only, transient, action-less and day-old notifications do not retain
 const plain=value=>JSON.parse(JSON.stringify(value))
 // Omarchy commands (a click and --action buttons) from a live notification:
 // kept in memory, never read back from a file, for 24 hours.
-function commandFixture() {
- const f=retainedFixture()
- f.ref.actions=[]
- f.row.execArgv='["omarchy-shell","-q","foamy.zendesk","show","4821"]'
- f.row.execActions=JSON.stringify([{label:'View in Zendesk',argv:['omarchy-shell','-q','foamy.zendesk','viewInZendesk','4821:5']},
-  {label:'Mark as read',argv:['omarchy-shell','-q','foamy.zendesk','markRead','4821:5']}])
- f.row.actionsJson='[]'
- const launched=[];f.state.Util={execArgv:argv=>{launched.push(argv);f.events.push('launch')}}
- return {...f,launched}
-}
 test('command notifications keep their click and buttons for the center',()=>{
  const {state,row,ref,jobs,events,launched}=commandFixture()
- assert.equal(state.retainHistoryAction(row,ref),true);assert.equal(state.pokes,1)
- assert.deepEqual(plain(state.centerActionList()),{'10-1':['View in Zendesk','Mark as read']})
- assert.equal(state.invokeCenterAction('10-1','2'),'unavailable')
- assert.equal(state.invokeCenterAction('10-1','x'),'invalid')
- assert.equal(state.invokeCenterAction('10-1','1'),'invoked');assert.deepEqual(events,[])
- assert.equal(state.invokeCenterAction('10-1','0'),'busy')
+ const token=observe(state,row,ref)
+ assert.equal(state.retainHistoryAction(row,ref),true);assert.ok(state.pokes)
+ assert.deepEqual(plain(state.centerActionList()),{'10-1':{revision:token,labels:['View in Zendesk','Mark as read']}})
+ assert.equal(state.invokeCenterAction('10-1','2',token),'unavailable')
+ assert.equal(state.invokeCenterAction('10-1','x',token),'invalid')
+ assert.equal(state.invokeCenterAction('10-1','1',token),'invoked');assert.deepEqual(events,[])
+ assert.equal(state.invokeCenterAction('10-1','0',token),'busy')
  jobs.shift().done(true)
  assert.deepEqual(launched,[['omarchy-shell','-q','foamy.zendesk','markRead','4821:5']])
  assert.deepEqual(events,['center','launch','remove','closed'])
@@ -197,36 +151,39 @@ test('command notifications keep their click and buttons for the center',()=>{
 })
 test('a retained click command runs after handling is persisted',()=>{
  const {state,row,ref,jobs,events,launched}=commandFixture()
+ const token=observe(state,row,ref)
  state.retainHistoryAction(row,ref)
- assert.equal(state.invokeCenterDefault('10-1'),'invoked');assert.deepEqual(events,[])
+ assert.equal(state.invokeCenterDefault('10-1',token),'invoked');assert.deepEqual(events,[])
  jobs.shift().done(true)
  assert.deepEqual(launched,[['omarchy-shell','-q','foamy.zendesk','show','4821']])
 })
 test('the center presses sender actions by index while the sender is live',()=>{
  const {state,row,ref,jobs,events}=retainedFixture()
- ref.actions.push({identifier:'reply',invoke(){events.push('reply')}})
+ ref.actions.push({identifier:'reply',text:'Reply',invoke(){events.push('reply')}})
  row.actionsJson=JSON.stringify([{identifier:'reply',text:'Reply'}])
+ const token=observe(state,row,ref)
  state.retainHistoryAction(row,ref)
- assert.deepEqual(plain(state.centerActionList()),{'10-1':['Reply']})
- assert.equal(state.invokeCenterAction('10-1','0'),'invoked');assert.deepEqual(events,['reply'])
+ assert.deepEqual(plain(state.centerActionList()),{'10-1':{revision:token,labels:['Reply']}})
+ assert.equal(state.invokeCenterAction('10-1','0',token),'invoked');assert.deepEqual(events,['reply'])
  jobs.shift().done(true);assert.deepEqual(events,['reply','center','remove','closed'])
 })
 test('actions expire 24 hours after arrival',()=>{
  const {state,row,ref,events}=commandFixture()
+ const token=observe(state,row,ref)
  state.retainHistoryAction(row,ref)
  state.now=10+86400000-1;assert.deepEqual(Object.keys(state.centerActionList()),['10-1'])
  state.now=10+86400000
- assert.equal(state.invokeCenterAction('10-1','0'),'unavailable')
- assert.equal(state.invokeCenterDefault('10-1'),'unavailable')
+ assert.equal(state.invokeCenterAction('10-1','0',token),'stale')
+ assert.equal(state.invokeCenterDefault('10-1',token),'stale')
  assert.deepEqual(plain(state.centerActionList()),{})
  assert.equal(Object.keys(state.retainedHistory).length,0);assert.equal(ref.tracked,false)
  assert.deepEqual(events,['closed'])
 })
 test('restored popups and released notifications offer the center nothing',()=>{
- const {state,row,ref}=commandFixture()
+ const {state,row,ref}=commandFixture(),token='prior-load'
  state.popupModel={count:1,get:()=>row};state.isRestoredRow=()=>true
  assert.deepEqual(plain(state.centerActionList()),{})
- assert.equal(state.invokeCenterAction('10-1','0'),'unavailable')
+ assert.equal(state.invokeCenterAction('10-1','0',token),'stale')
  state.isRestoredRow=()=>false;state.popupModel={count:0,get:()=>null}
  state.retainHistoryAction(row,ref);state.releaseHistoryKeys(['10-1'])
  assert.deepEqual(plain(state.centerActionList()),{})
@@ -248,19 +205,20 @@ test('clearing history releases pending callbacks but preserves newer arrivals',
 
 test('center delegates current commands with the same persist-before-launch ordering',()=>{
  const {state,jobs,events}=centerFixture([{timestamp:10,originalId:1,execArgv:'["tensaku-edit","/tmp/a picture.png"]'}])
- state.liveKeys[1]='10-1';state.liveRefs[1]={tracked:true,actions:[]}
- assert.equal(state.invokeCenterDefault('10-1'),'invoked');assert.deepEqual(events,[])
- assert.equal(state.invokeCenterDefault('10-1'),'busy')
+ const token=observe(state,state.popupModel.get(0),{tracked:true,actions:[]})
+ assert.equal(state.invokeCenterDefault('10-1',token),'invoked');assert.deepEqual(events,[])
+ assert.equal(state.invokeCenterDefault('10-1',token),'busy')
  jobs.shift().done(false);assert.deepEqual(events,[]);assert.ok(state.actionErrors['10-1'])
- assert.equal(state.invokeCenterDefault('10-1'),'invoked')
+ assert.equal(state.invokeCenterDefault('10-1',token),'invoked')
  jobs.shift().done(true);assert.deepEqual(events,['center','launch','remove'])
 })
-test('center never runs a command from a detached or reused native identity',()=>{
- for(const mode of ['detached','reused','restored']) {
-  const {state,jobs,events}=centerFixture([{timestamp:10,originalId:1,execArgv:'["unsafe"]'}])
-  state.liveKeys[1]=mode==='reused'?'11-1':'10-1';state.liveRefs[1]={tracked:mode!=='detached',actions:[]}
-  state.isRestoredRow=()=>mode==='restored'
-  assert.equal(state.invokeCenterDefault('10-1'),'unavailable');assert.equal(jobs.length,0);assert.deepEqual(events,[])
+test('a released or reused native identity refuses the old revision',()=>{
+ for(const mode of ['detached','reused']) {
+  const {state,jobs,events,row,ref}=commandFixture()
+  const token=observe(state,row,ref)
+  if(mode==='reused')state.liveRefs[1]={...ref}
+  else ref.tracked=false
+  assert.equal(state.invokeCenterDefault('10-1',token),'stale');assert.equal(jobs.length,0);assert.deepEqual(events,[])
  }
 })
 test('clearing before a cutoff releases every eligible live key, not just the first 100',()=>{
@@ -325,7 +283,8 @@ test('the center click on a live browser notification focuses the site window, e
  state.popupModel={count:1,get:()=>({id:7,originalId:7,timestamp:5,...outlook,summary:'x'})}
  state.liveKeys[7]='5-7';state.liveRefs[7]={tracked:true,actions:[{identifier:'default',invoke(){events.push('invoke')}}]}
  state.NotificationLogic.imageStem=row=>row.timestamp+'-'+row.originalId
- assert.equal(state.invokeCenterDefault('5-7'),'invoked');assert.equal(state.busyKeys['5-7'],true)
+ const token=observe(state,state.popupModel.get(0),state.liveRefs[7])
+ assert.equal(state.invokeCenterDefault('5-7',token),'invoked');assert.equal(state.busyKeys['5-7'],true)
  state.processes[0].done(false)
  assert.deepEqual(events,['invoke']);assert.equal(jobs[0].command,'forget')
 })
@@ -335,7 +294,8 @@ test('a center click whose focus fails at once asks for app focus and does not s
  state.liveKeys[7]='5-7';state.liveRefs[7]={tracked:true,actions:[]}
  state.NotificationLogic.imageStem=row=>row.timestamp+'-'+row.originalId
  state.siteFocusProcess={createObject:()=>null}
- assert.equal(state.invokeCenterDefault('5-7'),'invoked')
+ const token=observe(state,state.popupModel.get(0),state.liveRefs[7])
+ assert.equal(state.invokeCenterDefault('5-7',token),'invoked')
  // No callback: like a popup click, the helper is asked to focus the app.
  assert.equal(jobs.length,1);assert.equal(jobs[0].command,'focus');assert.equal(state.busyKeys['5-7'],true)
  jobs.shift().done(false,'','browser')
@@ -383,7 +343,8 @@ test('a site focus that never starts leaves no card busy and falls back to the b
   else {
    s.popupModel={count:1,get:()=>({id:1,originalId:1,timestamp:5,...outlook,summary:'x'})}
    s.liveKeys[1]='5-1';s.NotificationLogic.imageStem=r=>r.timestamp+'-'+r.originalId
-   assert.equal(s.invokeCenterDefault('5-1'),'invoked')
+   const token=observe(s,s.popupModel.get(0),s.liveRefs[1])
+   assert.equal(s.invokeCenterDefault('5-1',token),'invoked')
   }
   failedStart(s.processes[0])
   // No callback: both entry points ask the helper to focus the app, and a failed focus releases the row.
@@ -398,11 +359,11 @@ test('the center cannot invoke a card still on screen once its action lifetime i
  state.liveKeys[7]='5-7';state.liveRefs[7]={tracked:true,actions:[{identifier:'default',invoke(){events.push('invoke')}}]}
  state.NotificationLogic.imageStem=row=>row.timestamp+'-'+row.originalId
  state.now=5+state.centerActionLifetime
- assert.equal(state.centerRow('5-7'),null)
- assert.equal(state.invokeCenterDefault('5-7'),'unavailable')
+ const token=observe(state,state.popupModel.get(0),state.liveRefs[7])
+ assert.equal(state.invokeCenterDefault('5-7',token),'stale')
  assert.deepEqual(events,[]);assert.equal(jobs.length,0)
  state.now=4+state.centerActionLifetime
- assert.equal(state.invokeCenterDefault('5-7'),'invoked');assert.deepEqual(events,['invoke'])
+ assert.equal(state.invokeCenterDefault('5-7',token),'invoked');assert.deepEqual(events,['invoke'])
 })
 test('an Omarchy --action button runs exactly when the card shows it',()=>{
  const argv=['mpv','/tmp/a b.mp4']
@@ -421,5 +382,53 @@ test('an Omarchy --action button runs exactly when the card shows it',()=>{
    assert.equal(jobs.length,0,name);assert.deepEqual(events,[],name)
    assert.equal(state.actionErrors['1-1'],'This action is no longer available.',name)
   }
+ }
+})
+
+test('a retained action revision binds its archive row and command despite identical labels', () => {
+ const {state:s,events,jobs}=centerFixture([])
+ const n={id:1,tracked:true,appName:'Mail',summary:'First',hints:{'omarchy-exec-argv':'["fixture","first"]',
+  'omarchy-actions':JSON.stringify([{label:'View',argv:['fixture','first']}])},actions:[],dismiss(){this.tracked=false}}
+ s.liveRefs[1]=n;s.liveKeys[1]='10-1'
+ const first=s.centerSnapshot(n,s.NotificationLogic.snapshotOf(n,10))
+ s.retainHistoryAction(first,n)
+ const offer=s.centerActionList()['10-1']
+ assert.deepEqual(plain(offer),{revision:first.actionRevision,labels:['View']})
+ assert.match(offer.revision,/^[A-Za-z0-9._-]{1,128}$/)
+ // The native object has changed but the deferred model refresh has not run.
+ n.hints={'omarchy-exec-argv':'["fixture","second"]','omarchy-actions':JSON.stringify([{label:'View',argv:['fixture','second']}])}
+ assert.equal(s.invokeCenterAction('10-1','0',offer.revision),'stale')
+ assert.equal(s.invokeCenterDefault('10-1',offer.revision),'stale')
+ assert.equal(s.invokeCenterDefault('10-1',''),'stale')
+ assert.deepEqual(events,[]);assert.equal(jobs.length,0)
+ s.refreshPopup(n,1,10)
+ const next=s.centerActionList()['10-1']
+ assert.notEqual(next.revision,offer.revision)
+ assert.equal(s.retainedHistory['10-1'].actionRevision,next.revision)
+ assert.equal(s.invokeCenterAction('10-1','0',offer.revision),'stale')
+ assert.equal(s.invokeCenterAction('10-1','0',next.revision),'invoked')
+ jobs.shift().done(true)
+ assert.deepEqual(events,['center','launch','remove'])
+ assert.equal(s.invokeCenterDefault('10-1',next.revision),'stale')
+ assert.equal(s.invokeCenterDefault('10-1',''),'unavailable')
+})
+
+test('a delayed site focus cannot consume a replacement callback or dismiss its row', () => {
+ for (const focused of [false,true]) {
+  const {state:s,events,jobs,row,ref}=retainedFixture()
+  Object.assign(row,outlook)
+  const revision=observe(s,row,ref)
+  s.retainHistoryAction(row,ref)
+  assert.equal(s.invokeCenterDefault('10-1',revision),'invoked')
+  ref.actions=[{identifier:'default',invoke(){events.push('replacement')}}]
+  s.processes[0].done(focused)
+  assert.deepEqual(events,[]);assert.deepEqual(jobs,[]);assert.equal(s.busyKeys['10-1'],undefined)
+  assert.equal(s.invokeCenterDefault('10-1',revision),'stale')
+  s.refreshPopup(ref,1,10)
+  const next=s.centerActionList()['10-1']
+  assert.notEqual(next.revision,revision)
+  assert.equal(s.invokeCenterDefault('10-1',next.revision),'invoked')
+  s.processes[1].done(false)
+  assert.deepEqual(events,['replacement'])
  }
 })

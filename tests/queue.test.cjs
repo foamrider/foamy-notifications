@@ -11,7 +11,7 @@ function load(state, name) {
   vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), state)
 }
 function fixture() {
-  const state = vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"), popupFileQueue:[], helper:'/helper', lastError:'', helperUnavailable:false, helperStopping:false, runningJob:null,
+  const state = vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"), liveRefs:{},liveKeys:{},centerSources:{},popupFileQueue:[],replacementWrites:{}, helper:'/helper', lastError:'', helperUnavailable:false, helperStopping:false, runningJob:null,
     FoamyNative:require('../kit/node-loader.cjs').load('FoamyNative'),
     console:{warn(){}}, runNextPopupFileJob(){}})
   state.service = state
@@ -300,13 +300,13 @@ test('clear preserves actions, queued writes and deferred archives until the hel
     const s = fixture()
     const sent = withHelper(s), dismissed = []
     s.centerActionsChanged = () => {}
-    s.liveKeys = {}; s.liveRefs = {}; s.retainedHistory = {}
+    s.liveKeys = {}; s.liveRefs = {}; s.retainedHistory = {}; s.centerSources = {}
     function retain(id, key) {
       s.liveKeys[id] = key
       s.liveRefs[id] = {tracked:true, dismiss() { dismissed.push(key) }}
       s.retainedHistory[key] = {originalId:id}
     }
-    for (const name of ['deferMove', 'deleteDeferredArchives', 'releaseHistoryAction', 'clearHistory']) load(s, name)
+    for (const name of ['deferMove', 'deleteDeferredArchives', 'dropRetained', 'releaseHistoryAction', 'clearHistory']) load(s, name)
     retain(1, '1000-1')
     s.enqueueHistoryRead()
     let wrote = false

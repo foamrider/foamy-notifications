@@ -128,7 +128,7 @@ lost for lack of room:
   notification (D-Bus `CloseNotification`) withdraws it: it never shows and
   goes to history. A card on screen stays when its sender closes it, without
   its actions, as before. Notification Center removals (`releaseHistory`,
-  `releaseHistoryBefore`) and its clicks (`invokeDefault`) reach waiting
+  `releaseHistoryBefore`) and its clicks (`invokeDefaultV2`) reach waiting
   cards too.
 - **DND, snoozes and fullscreen.** A waiting card has not been seen, so it is
   treated like a new arrival: turning on DND sends it to history, unless it

@@ -84,7 +84,25 @@ if CENTER:
     center_service.write_text(
         center_service.read_text().replace(
             "    function seed(count: int): string {",
-            '    function focus(key: string): string { root.focusNotification(root.entries.find(function(row) { return row.key === key })); return "queued" }\n    function liveActions(): string { return JSON.stringify(root.liveActions) }\n    function press(key: string, index: int): string { root.pressAction(root.entries.find(function(row) { return row.key === key }), index); return "queued" }\n    function seed(count: int): string {',
+            """    function capture(key: string): string {
+      const row = root.entries.find(entry => entry.key === key)
+      const live = root.liveActions[key]
+      return JSON.stringify({row: row, live: row && live && live.revision === row.actionRevision ? live : null})
+    }
+    function focus(key: string): string {
+      const view = JSON.parse(capture(key))
+      root.focusNotification(view.row, true, "", null, view.live)
+      return "queued"
+    }
+    function liveActions(): string { return JSON.stringify(root.liveActions) }
+    function press(key: string, index: int): string { return pressSnapshot(capture(key), index) }
+    function pressSnapshot(snapshot: string, index: int): string {
+      const view = JSON.parse(snapshot)
+      root.pressAction(view.row, index, null, view.live)
+      return "queued"
+    }
+    function idle(): bool { return root.rowAction === null }
+    function seed(count: int): string {""",
         )
     )
     candidate = os.environ.get("FOAMY_CENTER_SERVICE", "")
@@ -931,7 +949,7 @@ try:
     focus_app.chmod(0o755)
     print("PASS: a hung or missing focus-app falls back to the sender callback; no busy card, no leaked Process")
 
-    # The center's click (invokeDefault, the contract the center calls) on a live
+    # The center's click (invokeDefaultV2, the contract the center calls) on a live
     # browser notification that names its site. With the site's app window
     # (Outlook's and Teams' case) Omarchy's focus-app raises it and the sender's
     # callback is not run, exactly as a popup click.
@@ -959,7 +977,8 @@ try:
         key = state()["groups"][0]["key"]
         before = len(dispatches())
         calls = omarchy_calls()
-        assert ipc("foamy.notifications", "invokeDefault", key) == "invoked", title
+        offer = json.loads(ipc("foamy.notifications", "centerActionsV2"))[key]
+        assert ipc("foamy.notifications", "invokeDefaultV2", key, offer["revision"]) == "invoked", title
         wait_for(
             lambda: state()["cardsBusy"] == 0 and state()["siteFocusProcesses"] == 0 and not state()["busy"],
             "center click settles " + title,
@@ -1085,7 +1104,7 @@ try:
                     timeout=10,
                 )
                 wait_for(lambda: state()["retainedActions"] == 0, "sender closure releases callback")
-                assert ipc("foamy.notifications", "invokeDefault", key) == "unavailable"
+                assert ipc("foamy.notifications", "invokeDefaultV2", key, "") == "unavailable"
                 ipc("foamy.notification-center.test", "clear")
             else:
                 ipc("foamy.notification-center.test", "focus", key)
@@ -1188,7 +1207,7 @@ try:
                 wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "raw popup archived")
                 center_rows = list((home / ".local/state/foamy-notifications/history").glob("*.json"))
             key = next(p.stem for p in center_rows if json.loads(p.read_text()).get("summary") == "Raw focus " + target)
-            assert ipc("foamy.notifications", "invokeDefault", key) == "unavailable"
+            assert ipc("foamy.notifications", "invokeDefaultV2", key, "") == "unavailable"
             ipc("foamy.notification-center.test", "focus", key)
         if CENTER:
             wait_for(
@@ -1322,6 +1341,7 @@ try:
             # Screenshot rows always use the center's fixed opener. A reload
             # also proves that no sender command survives as a live action.
             if mode in ["reload", "missing", "launch-failure"]:
+                old_offer = json.loads(ipc("foamy.notifications", "centerActionsV2"))[key]
                 process.stop()
                 process = hostenv.ProcessGroup(
                     ["quickshell", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log
@@ -1330,8 +1350,9 @@ try:
                     lambda: json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 1,
                     "screenshot survives shell reload",
                 )
-                assert ipc("foamy.notifications", "invokeDefault", key) == "unavailable"
-                assert ipc("foamy.notifications", "centerActions") == "{}", "a reload must release live commands"
+                assert ipc("foamy.notifications", "invokeDefaultV2", key, old_offer["revision"]) == "stale"
+                assert ipc("foamy.notifications", "invokeDefaultV2", key, "") == "unavailable"
+                assert ipc("foamy.notifications", "centerActionsV2") == "{}", "a reload must release live commands"
             if mode == "missing":
                 spaced_image.unlink()
             if mode == "launch-failure":
@@ -1360,7 +1381,8 @@ try:
             wait_for(
                 lambda: (
                     editor_marker.exists()
-                    and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0
+                    and ipc("foamy.notification-center.test", "idle") == "true"
+                    and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 1
                 ),
                 "center launches screenshot editor " + mode,
             )
@@ -1369,7 +1391,15 @@ try:
             assert opened.parent.parent == sessions and opened.name == "input.png", (
                 "center did not give the editor a private screenshot session"
             )
-            wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "screenshot cleanup " + mode)
+            ipc("foamy.notification-center.store", "remove", key)
+            wait_for(
+                lambda: (
+                    state()["popups"] == 0
+                    and not state()["busy"]
+                    and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0
+                ),
+                "screenshot cleanup " + mode,
+            )
     if CENTER:
         # Omarchy click commands and --action buttons stay pressable from the
         # center after the popup (in Foamy's memory only); a press runs once.
@@ -1378,7 +1408,7 @@ try:
         button.write_text('#!/bin/sh\nprintf "%s" "$1" > ' + str(button_marker) + "\n")
         button.chmod(0o755)
 
-        def send_buttons(summary):
+        def send_buttons(summary, replacement=None):
             hints = (
                 "{'urgency': <byte 1>, 'omarchy-exec-argv': <'"
                 + json.dumps(["button-stub", "click"])
@@ -1386,7 +1416,7 @@ try:
                 + json.dumps(
                     [
                         {"label": "View in Zendesk", "argv": ["button-stub", "view"]},
-                        {"label": "Mark as read", "argv": ["button-stub", "read"]},
+                        {"label": "Mark as read", "argv": ["button-stub", "updated" if replacement else "read"]},
                     ]
                 )
                 + "'>}"
@@ -1403,7 +1433,7 @@ try:
                     "--method",
                     "org.freedesktop.Notifications.Notify",
                     "Zendesk",
-                    "0",
+                    replacement.split("-")[1] if replacement else "0",
                     "",
                     summary,
                     "Anna: a reply",
@@ -1416,6 +1446,8 @@ try:
                 timeout=10,
                 stdout=subprocess.DEVNULL,
             )
+            if replacement:
+                return replacement
             wait_for(lambda: state()["popups"] == 1 and not state()["busy"], "button notification " + summary)
             key = state()["groups"][0]["key"]
             wait_for(
@@ -1435,15 +1467,28 @@ try:
             "clear before button scenarios",
         )
         key = send_buttons("Buttons")
-        assert json.loads(ipc("foamy.notifications", "centerActions")) == {key: ["View in Zendesk", "Mark as read"]}
-        ipc("foamy.notification-center.store", "peerChanged", "actions")
+        labels = ["View in Zendesk", "Mark as read"]
+
+        def capture():
+            return json.loads(ipc("foamy.notification-center.test", "capture", key))
+
+        wait_for(lambda: bool(capture()["live"]), "archive and buttons agree on the initial action revision")
+        first = capture()
+        assert first["live"]["labels"] == labels
+        assert json.loads(ipc("foamy.notifications", "centerActionsV2")) == {key: first["live"]}
+        send_buttons("Updated buttons", replacement=key)
         wait_for(
             lambda: (
-                json.loads(ipc("foamy.notification-center.test", "liveActions"))
-                == {key: ["View in Zendesk", "Mark as read"]}
+                (current := capture())["live"]
+                and current["live"]["revision"] != first["live"]["revision"]
+                and current["row"]["summary"] == "Updated buttons"
             ),
-            "center reads the live buttons",
+            "retained replacement reaches both archive and live buttons",
         )
+        assert capture()["live"]["labels"] == labels
+        ipc("foamy.notification-center.test", "pressSnapshot", json.dumps(first), "1")
+        wait_for(lambda: ipc("foamy.notification-center.test", "idle") == "true", "stale press settles")
+        assert not button_marker.exists() and capture()["row"]["key"] == key, "stale press changed the retained row"
         ipc("foamy.notification-center.test", "press", key, "1")
         wait_for(
             lambda: (
@@ -1451,9 +1496,9 @@ try:
             ),
             "center button runs once and clears the entry",
         )
-        assert button_marker.read_text() == "read"
+        assert button_marker.read_text() == "updated"
         wait_for(
-            lambda: ipc("foamy.notifications", "centerActions") == "{}" and state()["retainedActions"] == 0,
+            lambda: ipc("foamy.notifications", "centerActionsV2") == "{}" and state()["retainedActions"] == 0,
             "pressed buttons are released",
         )
         button_marker.unlink()
@@ -1496,7 +1541,10 @@ try:
         ipc("notifications", "dismissAll")
         wait_for(lambda: state()["popups"] == 0 and state()["retainedActions"] == 1, "withdrawn notification retained")
         wait_for(
-            lambda: json.loads(ipc("foamy.notification-center.test", "liveActions")).get(key) == ["Mark read"],
+            lambda: (
+                json.loads(ipc("foamy.notification-center.test", "liveActions")).get(key, {}).get("labels")
+                == ["Mark read"]
+            ),
             "center shows the retained button",
         )
         subprocess.run(

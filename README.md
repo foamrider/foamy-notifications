@@ -169,22 +169,27 @@ notifications released as described above. Restored messages
 cannot recover old app callbacks. Failed actions keep the notification available
 for retry. The center retains its own history and optional image previews.
 
-Notification Center can invoke a live default action through
-`foamy.notifications invokeDefault <timestamp-id>`. The method returns
-`invoked`, `unavailable`, `busy`, or `invalid`. It accepts only an exact current notification
-key and handles that notification without clearing its whole duplicate group.
-For a visible popup with its current tracked native identity, its structured
-command runs with the same persist-before-launch ordering as a popup click.
+The daemon advertises live notification actions through
+`foamy.notifications centerActionsV2`. Each actionable notification key maps to
+`{"revision":"…","labels":["…"]}`. A default-only notification has an empty label
+list. Its popup or history file carries the same opaque `actionRevision`. The
+center offers an action when its displayed row and the live offer agree.
 
-With the center enabled, a notification's live actions stay available after
-popup expiry, hiding, and DND silencing, so the center offers the same click and
-buttons as the popup: the sender's own actions, and Omarchy's structured click
-command (`omarchy-exec-argv`) and `--action` buttons (`omarchy-actions`).
-`foamy.notifications centerActions` returns `{ "<timestamp-id>": ["label", …] }`
-for every notification whose buttons the center may still press, and
-`invokeCenterAction <timestamp-id> <index>` presses one (the same results as
-`invokeDefault`). Foamy runs the action itself, with the popup's
-persist-before-launch ordering; the center only shows labels.
+`invokeDefaultV2 <timestamp-id> <revision>` invokes the click action.
+`invokeCenterActionV2 <timestamp-id> <index> <revision>` invokes a button.
+Both check the current native notification and handle only that key. A matching
+command uses the popup's persist-before-launch ordering. A replacement that
+arrives while the old click is being saved gets its own history key. The daemon
+saves the replacement before launching a command that could restart the shell.
+
+An `invoked` reply acknowledges acceptance. A refused command returns `failed`,
+and a replaced, released or expired revision returns `stale`. Other results
+are `unavailable`, `busy`, and `invalid`. An empty revision on `invokeDefaultV2`
+checks whether the center can use its archive fallback. Only `unavailable`
+permits that fallback.
+
+With the center enabled, the daemon keeps sender callbacks and Omarchy click
+and button commands after popup expiry, hiding, and DND silencing.
 
 These actions live only in this shell's memory, taken from the notification as
 it arrived: restored and archived command vectors are never used, and nothing is
@@ -267,8 +272,8 @@ DND bypass rules also apply to snoozes; normal Omarchy action feedback still app
 
 The two plugins talk over IPC only; neither reads, writes or deletes the other's
 files or runs the other's scripts. Foamy publishes its read-only file locations
-with `foamy.notifications storeInfo`, and answers `invokeDefault`,
-`centerActions`, `invokeCenterAction`,
+with `foamy.notifications storeInfo`, and answers `invokeDefaultV2`,
+`centerActionsV2`, `invokeCenterActionV2`,
 `releaseHistory`, `releaseHistoryBefore` (which now also delete Foamy's own copies),
 `preferences` and `setPreference` (Foamy saves its own `shell.json` entry through
 the host's `shell.updateEntryInline`). It
