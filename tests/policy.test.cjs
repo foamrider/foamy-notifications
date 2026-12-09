@@ -26,6 +26,15 @@ test('number settings take their documented whole-number range',()=>{
   }
  }
 });
+test('malformed settings containers are refused and an absent plugin uses defaults',()=>{
+ for(const config of [[], null, true, 1, 'text', {plugins:{}}, {plugins:null}, {plugins:'text'}]) {
+  const parsed=P.parse(JSON.stringify(config));
+  assert.equal(parsed.settings,null,JSON.stringify(config));
+  assert.ok(parsed.error);
+ }
+ for(const config of [{}, {plugins:[]}, {plugins:[{id:'other.plugin'}]}])
+  assert.deepEqual(P.parse(JSON.stringify(config)).settings,P.defaults());
+});
 test('structured settings are checked: JSON, enums, named monitor, browser mappings',()=>{
  assert.match(P.parse('{').error,/SyntaxError/);
  const mapping={origin:'outlook.office.com',windowClass:'vivaldi-x'};
@@ -97,12 +106,6 @@ test('sender markup never manufactures an image tag and command arguments stay s
  for(const bad of ['echo unsafe','','[]','{}','[1]','[""]','["-rf"]',JSON.stringify(['a\u0000b']),JSON.stringify(Array(33).fill('ls')),JSON.stringify(['ls','x'.repeat(4097)])])
   assert.equal(L.parseExecArgv(bad),null,bad.slice(0,60));
  assert.deepEqual(L.parseExecArgv('["printf","$(touch nope)"]'),['printf','$(touch nope)']);
- // A lone surrogate has no UTF-8 form: the helper's pipe and the launcher would
- // each send another argv than the one shown. A pair is one character and stays.
- for(const bad of ['["prog","x\\ud800y"]','["prog","x\\udc00"]','["prog","\\ud800"]','["\\udfff"]','["prog","\\ud83d\\ud83d"]'])
-  assert.equal(L.parseExecArgv(bad),null,bad);
- assert.deepEqual(L.parseExecArgv('["prog","a\\ud83d\\ude00b"]'),['prog','a\u{1F600}b']);
- assert.equal(L.parseExecActions(JSON.stringify([{label:'Open',argv:['prog','x\ud800']}])),null);
  assert.deepEqual(L.parseExecArgv(JSON.stringify(['ls',...Array(31).fill('x'.repeat(4096))]))?.length,32);
 });
 

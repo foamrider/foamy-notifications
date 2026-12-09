@@ -78,6 +78,12 @@ Item {
   // Primitive snapshots only; live QObjects stay in liveRefs until explicitly closed.
   property var retainedHistory: ({})
 
+  // Only live native notifications own these records. A newly loaded service
+  // starts a different revision sequence, including a Loader reload in the same shell.
+  readonly property string actionEpoch: Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + "-" + Math.random().toString(36).slice(2)
+  property double actionSequence: 0
+  property var centerSources: ({})
+
   // PersistentProperties handles in-process QML reloads. The on-disk
   // state.json (settingsPath) is the cross-restart backstop — its `dnd` key
   // is hydrated into persisted.doNotDisturb on startup and written back via
@@ -143,6 +149,8 @@ Item {
   }
 
   property var preferences: Preferences.defaults()
+  property bool configLoadFinished: false
+  readonly property bool deliveryReady: configLoadFinished && !settingsLoading
   property string configError: ""
   property string lastError: ""
   // The bundled native helper, bin/<arch>/foamy-notifications-helper (foamy-kit FoamyNative).
@@ -189,11 +197,15 @@ Item {
         service.centerEnabled = JSON.stringify(layout).indexOf('"foamy.notification-center"') >= 0
       } else
         console.warn("foamy.notifications configuration:", parsed.error)
+      service.configLoadFinished = true
     }
-    onLoadFailed: service.configError = "Cannot read notification settings; using last valid settings"
+    onLoadFailed: {
+      service.configError = "Cannot read notification settings; using last valid settings"
+      service.configLoadFinished = true
+    }
   }
   onPreferencesChanged: {
-    fitLimit = maxFitLimit
+    resetFit()
     scheduleRebuild()
     refreshContext()
     pokeCenter("preferences")
@@ -338,580 +350,25 @@ Item {
     }
   }
 
-  // An omarchy-notification-send --action button: its argv goes through the
-  // approval gate like the click command (runCommand).
+  // An omarchy-notification-send --action button. Its argv runs like the click
+  // command: handling is persisted first, because the command may restart the shell.
   function runExecAction(group, index) {
-    var request = commandRequest("popup", group, group.keys, "exec", index)
-    if (!request) {
+    var actions = NotificationLogic.parseExecActions(group.execActions)
+    if (!actions || !(index >= 0 && index < actions.length)) {
       finishAction(group.key, "This action is no longer available.")
       return
     }
-    runCommand(request, "")
-  }
-
-  // ---------------------------------------------------- command approval
-  //
-  // Any program that may send a notification can attach a command to it: the
-  // click command (omarchy-exec-argv) and --action buttons (omarchy-actions).
-  // Showing a notification is no permission to run commands, so such a command
-  // runs only when the user approved that exact argv: once, in the prompt, or
-  // always (approvedCommands, kept by the helper in approved-commands.json).
-  // Every path that runs one goes through runCommand; it is the only caller
-  // of Util.execArgv. The sender's own actions, links, codes and app focus
-  // need no approval. README "Commands from notifications".
-  // The always-allowed argvs, as the helper last reported them, for Settings
-  // and the prompt only: the user's (Always allow, or their own edit of the
-  // file), the built-in ones the user did not remove (the helper's
-  // approvals::PRESETS) and those they removed. No run is decided from
-  // these: the helper confirms each click from the file (checkCommand).
-  property var approvedCommands: []
-  property var approvedPresets: []
-  property var removedPresets: []
-  // "loading", "ready" or "unreadable" (approved-commands.json could not be
-  // read: Always allow is off until it is fixed).
-  property string approvalsState: "loading"
-  property string approvalsError: ""
-  // The open prompt: commandRequest() plus `id`, or null. One at a time; a new
-  // request replaces it.
-  property var approvalRequest: null
-  property double approvalSerial: 0
-  // The prompt's controls work only after approvalArmMs (longer than a double
-  // click), and approving only once the whole command was on screen.
-  property bool approvalArmed: false
-  property bool approvalSeen: false
-  property bool approvalSaving: false
-  property bool approvalSaveFailed: false
-  // The keyboard's control on the prompt: 0 Run once, 1 Always allow, 2 Cancel.
-  property int approvalChoice: 2
-  readonly property int approvalArmMs: 750
-  readonly property var approvalDisplay: approvalRequest ? NotificationLogic.commandDisplay(approvalRequest.argv) : ({
-      text: "",
-      fits: true
-    })
-  // "" when Always allow is offered, else why not (CommandApproval.alwaysUnavailable).
-  // A built-in command needs no free entry: Always allow only takes its removal back.
-  readonly property string approvalAlwaysUnavailable: approvalsState === "loading" ? "loading" : approvalsState !== "ready" ? "unreadable" : approvedCommands.length >= NotificationLogic.APPROVED_COMMAND_LIMIT && !(approvalRequest && (NotificationLogic.commandApproved(approvedPresets, approvalRequest.argv) || NotificationLogic.commandApproved(removedPresets, approvalRequest.argv))) ? "full" : ""
-  // The output that shows the prompt: the one clicked to open it, else where
-  // its card shows, else the first target.
-  readonly property string approvalScreen: outputForApproval(approvalRequest)
-  function outputForApproval(request) {
-    if (!request)
-      return ""
-    var group = groupHolding(request)
-    if (group)
-      return request.screen && showsGroupOn(request.screen, group) ? request.screen : screenShowing(group)
-    return request.origin === "center" && targetMonitors.length ? targetMonitors[0] : ""
-  }
-  onApprovalScreenChanged: {
-    // A new window has its own pointer coordinates.
-    approvalOrigin = pointerAt && pointerAt.screen === approvalScreen ? {
-      x: pointerAt.x,
-      y: pointerAt.y
-    } : null
-    approvalPointerClear = false
-    if (approvalRequest && !approvalScreen)
-      Qt.callLater(checkApproval)
-  }
-  property real approvalPromptHeight: 0
-  // The dead zone. A pointer answer approves only once the pointer was seen
-  // at least approvalZone px from approvalOrigin, in the prompt's window:
-  // where the pointer was when the prompt opened, else (it was not in that
-  // window) the first place it is seen there after. A move or a press
-  // counts; a release does not (the release of the click that opened the
-  // prompt). So a second click, or a click on a card's button that the
-  // prompt now covers, at the same place never approves; a press far
-  // enough away approves at once. The keyboard is not affected.
-  readonly property int approvalZone: 32
-  property var approvalOrigin: null
-  property bool approvalPointerClear: false
-  // The last press in a popup window ({screen, x, y}, moved with the pointer
-  // until its release): the activation that may open a prompt. Cleared once
-  // its release is handled.
-  property var activationPointer: null
-  // Where the pointer is ({screen, x, y} in that popup window), null when
-  // it is in none.
-  property var pointerAt: null
-  // Each helper job that reads or changes the list has a number, which only
-  // goes up; only the reply to the newest one sets the list, so an older
-  // reply that arrives after a newer change (a removal) cannot undo it.
-  property double approvalsIssued: 0
-  // The click whose command waits for the helper's answer ({id, request,
-  // screen}), one at a time. Its answer counts only while it is this one
-  // (`id` only goes up) and within approvalCheckMs: a late one asks.
-  property var approvalCheck: null
-  property double approvalChecks: 0
-  readonly property int approvalCheckMs: 2000
-  Timer {
-    id: approvalCheckLate
-    interval: service.approvalCheckMs
-    onTriggered: if (service.approvalCheck)
-      service.finishCheck(service.approvalCheck.id, false)
-  }
-  // A read that failed for a reason other than the file (the queue was full,
-  // the helper restarted) is tried again, with a growing delay.
-  property int approvalsRetries: 0
-  Timer {
-    id: approvalsRetry
-    onTriggered: service.loadApprovals()
-  }
-  Timer {
-    id: approvalArm
-    interval: service.approvalArmMs
-    onTriggered: service.approvalArmed = true
-  }
-
-  // A notification's command: `origin` "popup" (a card on screen; `row` is its
-  // group) or "center" (centerRow), `kind` "default" (the click) or "exec"
-  // (--action button `index`). Null when the row carries no such command.
-  function commandRequest(origin, row, keys, kind, index) {
-    var actions = kind === "exec" ? NotificationLogic.parseExecActions(row.execActions) : null
-    var argv = kind === "default" ? NotificationLogic.parseExecArgv(row.execArgv) : actions && index >= 0 && index < actions.length ? actions[index].argv : null
-    if (!argv)
-      return null
-    return {
-      origin: origin,
-      key: row.key,
-      keys: keys.slice(),
-      kind: kind,
-      index: index,
-      argv: argv,
-      fingerprint: NotificationLogic.popupFingerprint(row),
-      row: Object.assign({}, row)
-    }
-  }
-
-  // The request as its notification is now, or null when that notification is
-  // gone, changed in any way the card draws, or carries another command.
-  function currentCommand(request) {
-    var group = request.origin === "center" ? null : groupHolding(request)
-    var row = request.origin === "center" ? centerRow(request.key) : group ? Object.assign({}, group) : null
-    var keys = request.origin === "center" ? [request.key] : group ? group.keys : []
-    if (!row)
-      return null
-    // A merged duplicate makes the newest key the group's: same card, same command.
-    row.key = group ? group.key : request.key
-    var now = commandRequest(request.origin, row, keys, request.kind, request.index)
-    if (!now || now.fingerprint !== request.fingerprint || !NotificationLogic.sameArgv(now.argv, request.argv))
-      return null
-    return now
-  }
-
-  // The gate. Without `grant` the helper is asked whether the file allows
-  // that exact argv now (checkCommand): the command runs only when it says
-  // so, else the prompt opens. `grant` ("once" or "always") comes only from
-  // the prompt (answerApproval). A command that runs has its handling
-  // persisted first: it may restart the shell.
-  // Returns "invoked", "checking" (the helper answers; then it runs or the
-  // prompt opens), "approval", "busy" or "unavailable".
-  function runCommand(request, grant) {
-    var current = request ? currentCommand(request) : null
-    if (!current) {
-      if (request && sameNotification(approvalRequest, request))
-        closeApproval()
-      return "unavailable"
-    }
-    if (busyKeys[current.key])
-      return "busy"
-    if (!grant)
-      return checkCommand(current)
-    launchCommand(current)
-    return "invoked"
-  }
-
-  // Asks the helper, through the job queue, whether the file as it is now
-  // allows `request`'s argv. Anything but a yes in time asks: not allowed, a
-  // rejected file, the helper busy, unavailable or late, a full queue.
-  function checkCommand(request) {
-    if (approvalCheck)
-      return "busy"
-    var id = ++approvalChecks
-    approvalCheck = {
-      id: id,
-      request: request,
-      pointer: request.origin === "popup" ? activationPointer : null
-    }
-    approvalCheckLate.restart()
-    var queued = approvalsJob("allowed", {
-      argv: request.argv.slice()
-    }, function (list) {
-      service.finishCheck(id, !!list && list.allowed === true)
-    })
-    if (!queued) {
-      finishCheck(id, false)
-      return "approval"
-    }
-    return "checking"
-  }
-
-  // The helper's answer for the check `id`: run, or open the prompt. Nothing
-  // happens for a check that was replaced or answered late, or a
-  // notification that changed or went away meanwhile.
-  function finishCheck(id, granted) {
-    var check = approvalCheck
-    if (!check || check.id !== id)
-      return
-    endCheck()
-    var current = currentCommand(check.request)
-    if (!current || busyKeys[current.key])
-      return
-    if (granted)
-      launchCommand(current)
-    else
-      openApproval(current, check.pointer)
-  }
-
-  // No check is open any more: its card may expire or give way again.
-  function endCheck() {
-    approvalCheck = null
-    approvalCheckLate.stop()
-    scheduleRebuild()
-  }
-
-  // The sender withdrew the notification `key` (CloseNotification): what it
-  // asked to run is taken back. Its open prompt closes, and an open check
-  // ends, so nothing runs and no prompt opens; the card may stay.
-  function senderWithdrew(key) {
-    var closed = {
-      key: key,
-      keys: [key]
-    }
-    if (sameNotification(approvalRequest, closed))
-      closeApproval()
-    if (approvalCheck && sameNotification(approvalCheck.request, closed))
-      endCheck()
-  }
-
-  function launchCommand(current) {
-    if (sameNotification(approvalRequest, current))
-      closeApproval()
+    var row = Object.assign({}, group)
+    var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
-    busy[current.key] = true
+    busy[row.key] = keys.length > 1 ? keys : true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
-    var argv = current.argv.slice()
-    commitHandled(current.row, current.keys, function () {
+    var argv = actions[index].argv
+    commitHandled(row, keys, function () {
       Util.execArgv(argv)
     })
-  }
-
-  // Whether Settings lists `argv` (removeApproval). Never a reason to run it.
-  function approvalListed(argv) {
-    return NotificationLogic.commandApproved(approvedCommands, argv) || NotificationLogic.commandApproved(approvedPresets, argv)
-  }
-
-  // Whether two requests are for the same notification (or duplicate group).
-  function sameNotification(a, b) {
-    if (!a || !b)
-      return false
-    return a.key === b.key || a.keys.indexOf(b.key) >= 0 || b.keys.indexOf(a.key) >= 0
-  }
-
-  // The card group that holds the request's notification: its key changes
-  // when a new identical duplicate merges into it.
-  function groupHolding(request) {
-    if (!request)
-      return null
-    for (const group of displayGroups) {
-      if (group.key === request.key || group.keys.indexOf(request.key) >= 0)
-        return group
-    }
-    return null
-  }
-
-  // Every pointer press, release and move in a popup window (window
-  // coordinates; `phase` "press", "release" or "move"). A press is seen
-  // before the item under it handles it, a release after: the click a card
-  // handles on release finds its press in activationPointer, which goes once
-  // that release was handled. A release is never a dead-zone observation:
-  // the release of the click that opened the prompt is not a new place.
-  function notePointer(screen, x, y, phase) {
-    pointerAt = {
-      screen: screen,
-      x: x,
-      y: y
-    }
-    if (phase === "press" || activationPointer && activationPointer.screen === screen && phase === "move")
-      activationPointer = {
-        screen: screen,
-        x: x,
-        y: y
-      }
-    else if (phase === "release") {
-      Qt.callLater(clearActivationPointer)
-      return
-    }
-    if (!approvalRequest || approvalPointerClear || screen !== approvalScreen)
-      return
-    if (!approvalOrigin)
-      approvalOrigin = {
-        x: x,
-        y: y
-      }
-    else if (Math.hypot(x - approvalOrigin.x, y - approvalOrigin.y) >= approvalZone)
-      approvalPointerClear = true
-  }
-  function clearActivationPointer() {
-    activationPointer = null
-  }
-  // The pointer left the popup window on `screen`.
-  function pointerLeft(screen) {
-    if (pointerAt && pointerAt.screen === screen)
-      pointerAt = null
-  }
-
-  // Opens the prompt for `request`. `pointer` ({screen, x, y}) is the click
-  // that opened it, null when no pointer did: the prompt shows on its output.
-  function openApproval(request, pointer) {
-    // The prompt reports when the whole command was on screen; the same
-    // command asked again keeps that.
-    if (!approvalRequest || !NotificationLogic.sameArgv(approvalRequest.argv, request.argv))
-      approvalSeen = false
-    approvalRequest = Object.assign({
-      id: ++approvalSerial,
-      screen: pointer ? pointer.screen : ""
-    }, request)
-    // The dead zone is around where the pointer is now, when it is in the
-    // prompt's window; else around the click that opened it (a touch tap
-    // leaves the window on its release, before the helper answers).
-    var at = pointerAt && pointerAt.screen === approvalScreen ? pointerAt : pointer && pointer.screen === approvalScreen ? pointer : null
-    approvalOrigin = at ? {
-      x: at.x,
-      y: at.y
-    } : null
-    approvalPointerClear = false
-    approvalArmed = false
-    // A new prompt is never saving: a pending Always allow belongs to the old one.
-    approvalSaving = false
-    approvalSaveFailed = false
-    approvalChoice = 2
-    approvalArm.restart()
-    // The card stays while its prompt is open (pinnedGroup, no expiry).
-    scheduleRebuild()
-  }
-
-  function closeApproval() {
-    if (!approvalRequest)
-      return
-    approvalRequest = null
-    approvalArm.stop()
-    approvalArmed = false
-    approvalSaving = false
-    if (keyboardMode)
-      stopKeyboard()
-    scheduleRebuild()
-  }
-
-  // The prompt closes when its notification changes or goes away.
-  function checkApproval() {
-    if (approvalRequest && (!approvalScreen || !currentCommand(approvalRequest)))
-      closeApproval()
-  }
-
-  // The user's answer on the prompt `id`: "once", "always" or "decline".
-  // Only the prompt's controls call this; `byPointer` when they were clicked
-  // (the dead zone applies), not for the keyboard.
-  function answerApproval(id, choice, byPointer) {
-    var request = approvalRequest
-    if (!request || request.id !== id)
-      return false
-    // Cancel always works, also while Always allow is being saved: the
-    // saved approval then stays, but the command does not run.
-    if (choice === "decline") {
-      closeApproval()
-      return true
-    }
-    if (approvalSaving || !approvalArmed || !approvalSeen || !approvalDisplay.fits || (choice !== "once" && choice !== "always"))
-      return false
-    if (byPointer && !approvalPointerClear)
-      return false
-    if (choice === "once")
-      return runCommand(request, "once") === "invoked"
-    if (approvalAlwaysUnavailable)
-      return false
-    // Nothing is stored for a notification that changed or went away.
-    if (!currentCommand(request)) {
-      closeApproval()
-      return false
-    }
-    approvalSaving = true
-    approvalSaveFailed = false
-    var queued = approvalsJob("approve", {
-      argv: request.argv.slice()
-    }, function (list, reason) {
-      var open = !!service.approvalRequest && service.approvalRequest.id === id
-      if (open)
-        service.approvalSaving = false
-      if (!list) {
-        service.reportApprovals(reason === "full" ? "The always-allowed commands are full" : "Could not save the approved command")
-        if (open)
-          service.approvalSaveFailed = true
-        // The file may hold more than the list shown (an earlier save whose
-        // answer this one replaced): show what it holds.
-        if (reason !== "unreadable")
-          service.loadApprovals()
-        return
-      }
-      // Stored. It runs only while its prompt is still open: Cancel, or a
-      // newer prompt, came first otherwise.
-      if (open)
-        service.runCommand(request, "always")
-    })
-    if (!queued) {
-      approvalSaving = false
-      approvalSaveFailed = true
-    }
-    return queued
-  }
-
-  // Queues `op` for approved-commands.json. `done(list, reason)` gets the
-  // checked list, or null and the helper's reason. Only the newest job's
-  // reply sets approvedCommands; a rejected file drops every grant whatever
-  // the order, since approving nothing is always safe. False when the queue
-  // refused the job (done is not called then).
-  function approvalsJob(op, data, done) {
-    var seq = ++approvalsIssued
-    var enqueuing = true
-    var queued = enqueueHelperJob(op, data, function (ok, out, reason) {
-      // A refusal calls back before enqueueHelperJob returns: the caller handles it.
-      if (enqueuing)
-        return
-      var list = ok ? NotificationLogic.parseApprovals(out) : null
-      // A successful revoke must confirm that the saved list excludes it.
-      if (list && op === "revoke" && (NotificationLogic.commandApproved(list.commands, data.argv) || NotificationLogic.commandApproved(list.presets, data.argv))) {
-        done(null, "still-listed")
-        return
-      }
-      // The helper's answer did not hold a valid list: as unsafe as a bad file.
-      if (ok && !list)
-        reason = "unreadable"
-      if (!list && reason === "unreadable")
-        service.rejectApprovals("Cannot read the always-allowed commands; none are allowed")
-      else if (list && seq === service.approvalsIssued)
-        service.acceptApprovals(list)
-      done(list, reason || "")
-    })
-    enqueuing = false
-    return queued
-  }
-
-  // approved-commands.json was rejected (helper reason "unreadable"): nothing
-  // is always allowed until the user fixes or removes it.
-  function rejectApprovals(message) {
-    approvalsRetry.stop()
-    // Each click checks the file again: the center hears only of a change,
-    // not of every identical failure (it reads the list again each time).
-    var changed = approvalsState !== "unreadable" || approvalsError !== message || approvedCommands.length > 0 || approvedPresets.length > 0 || removedPresets.length > 0
-    approvedCommands = []
-    approvedPresets = []
-    removedPresets = []
-    approvalsState = "unreadable"
-    reportApprovals(message)
-    if (changed)
-      pokeCenter("approvals")
-  }
-
-  function reportApprovals(message) {
-    approvalsError = message
-    reportPersistenceError(message)
-  }
-
-  function acceptApprovals(list) {
-    approvalsRetry.stop()
-    approvalsRetries = 0
-    var changed = JSON.stringify(list.commands) !== JSON.stringify(approvedCommands) || JSON.stringify(list.presets) !== JSON.stringify(approvedPresets) || JSON.stringify(list.removed) !== JSON.stringify(removedPresets) || approvalsState !== "ready" || approvalsError !== ""
-    approvedCommands = list.commands
-    approvedPresets = list.presets
-    removedPresets = list.removed
-    approvalsState = "ready"
-    approvalsError = ""
-    if (changed)
-      pokeCenter("approvals")
-  }
-
-  // Reads the list again. `failure`, when given, is what went wrong before
-  // (an unsaved removal); it stays reported once the list is shown.
-  function loadApprovals(failure) {
-    var queued = approvalsJob("approvals", {}, function (list, reason) {
-      if (list) {
-        if (failure) {
-          service.reportApprovals(failure)
-          service.pokeCenter("approvals")
-        }
-        return
-      }
-      if (reason !== "unreadable")
-        service.retryApprovals()
-    })
-    if (!queued)
-      retryApprovals()
-  }
-
-  // The list could not be read for a reason other than the file: approve
-  // nothing meanwhile, and read it again after 1, 2, 4 … at most 60 s.
-  function retryApprovals() {
-    // No helper for this CPU, or it cannot start: nothing to wait for.
-    if (helperUnavailable) {
-      rejectApprovals(FoamyNative.UNAVAILABLE_TEXT)
-      return
-    }
-    if (approvalsState !== "loading" || approvedCommands.length || approvedPresets.length)
-      pokeCenter("approvals")
-    approvedCommands = []
-    approvedPresets = []
-    removedPresets = []
-    approvalsState = "loading"
-    approvalsRetry.interval = Math.min(60000, 1000 * Math.pow(2, approvalsRetries))
-    approvalsRetries = Math.min(approvalsRetries + 1, 6)
-    approvalsRetry.restart()
-  }
-
-  // `approvedCommands` IPC: each always-allowed argv with its prompt
-  // display, the built-in ones first (`builtIn`). `limit` bounds the user's.
-  function approvalList() {
-    function entry(builtIn) {
-      return function (argv) {
-        return {
-          argv: argv,
-          display: NotificationLogic.commandDisplay(argv).text,
-          builtIn: builtIn
-        }
-      }
-    }
-    return {
-      state: approvalsState,
-      error: approvalsError,
-      limit: NotificationLogic.APPROVED_COMMAND_LIMIT,
-      commands: approvedPresets.map(entry(true)).concat(approvedCommands.map(entry(false)))
-    }
-  }
-
-  // `removeApprovedCommand`: the only change from outside the prompt, and it
-  // can only take an entry away. The confirmed list changes on the reply.
-  // `entryJson` is {"argv": [...]}, not a bare array: `qs ipc call` splits
-  // an argument written as [a,b] into several arguments.
-  function removeApproval(entryJson) {
-    var argv = null, entry = null
-    try {
-      entry = JSON.parse(String(entryJson || ""))
-      argv = entry && typeof entry === "object" && !Array.isArray(entry) ? entry.argv : null
-    } catch (e) {
-      return "invalid"
-    }
-    if (!Array.isArray(argv) || approvalsState !== "ready")
-      return approvalsState === "ready" ? "invalid" : "unavailable"
-    if (!approvalListed(argv))
-      return "missing"
-    var queued = approvalsJob("revoke", {
-      argv: argv
-    }, function (list, reason) {
-      // Show what the file holds now rather than a removal that was not saved.
-      if (!list && reason !== "unreadable")
-        service.loadApprovals("Could not save the change to the always-allowed commands")
-    })
-    if (!queued)
-      return "busy"
-    return "pending"
   }
 
   property string clipboardSecret: ""
@@ -1043,6 +500,10 @@ Item {
     var originalId = notification.id
     var key = liveRefs[originalId] === notification ? liveKeys[originalId] : ""
     var snapshot = key ? NotificationLogic.replacementSnapshot(notification, originalId, Number(key.split("-")[0])) : snapshotOf(notification)
+    var timestamp = timestampForReplacement(snapshot)
+    var separate = timestamp !== snapshot.timestamp
+    snapshot.timestamp = timestamp
+    invalidateReplacementWrite(NotificationLogic.imageStem(snapshot))
     snapshot.actionsJson = "[]"
     // Replacement hints are cached until their own property signal fires. Finish
     // copying the group's remaining changes into primitives before deferred delivery;
@@ -1065,8 +526,6 @@ Item {
       delete liveKeys[originalId]
       delete liveRefs[originalId]
       cancelPendingWrites([key])
-      // A prompt opened from this notification's live command closes.
-      Qt.callLater(checkApproval)
     }
     if (pendingIndex >= 0)
       pendingNotifications[pendingIndex] = {
@@ -1081,11 +540,16 @@ Item {
     }
     // The first popup insert may already be deferred; update it after that insert.
     Qt.callLater(function () {
+      if (separate) {
+        service.handleDetachedSnapshot(snapshot, historyOnly)
+        return
+      }
       if (service.handledKeys[key])
         return
       for (var i = 0; i < popupModel.count; i++) {
         if (NotificationLogic.imageStem(popupModel.get(i)) !== key)
           continue
+        popupModel.setProperty(i, "actionRevision", "")
         var roles = NotificationLogic.popupRoles()
         for (var r = 0; r < roles.length; r++)
           popupModel.setProperty(i, roles[r], snapshot[roles[r]])
@@ -1101,12 +565,12 @@ Item {
   }
 
   function receiveDetachedSnapshot(snapshot) {
-    if (!preferences.suppressFullscreen && preferences.monitor !== "pointer") {
+    if (deliveryReady && !needsMonitorContext()) {
       handleDetachedSnapshot(snapshot, false)
       return
     }
     if (pendingNotifications.length >= 100) {
-      reportPersistenceError("Notification monitor-context backlog is full")
+      reportPersistenceError("Notification delivery backlog is full")
       return
     }
     pendingNotifications = pendingNotifications.concat([
@@ -1147,14 +611,14 @@ Item {
     // captured for the popup card.
     notification.tracked = true
     var snapshot = snapshotOf(notification)
+    snapshot.timestamp = timestampForReplacement(snapshot)
     var previousKey = liveKeys[snapshot.originalId]
-    if (previousKey) {
+    if (previousKey)
       dropRetained(previousKey)
-      // The reused id is another notification now: a prompt for the old one closes.
-      Qt.callLater(checkApproval)
-    }
     liveRefs[snapshot.originalId] = notification
     liveKeys[snapshot.originalId] = NotificationLogic.imageStem(snapshot)
+    centerSnapshot(notification, snapshot)
+    var refresh = watchForUpdates(notification, snapshot)
     // True while the first popup insert below waits for the end of this event
     // loop turn: until it runs, an update has no row to go to.
     var insertPending = false
@@ -1176,7 +640,7 @@ Item {
       else if (insertPending)
         updated = NotificationLogic.replacementSnapshot(notification, snapshot.originalId, snapshot.timestamp)
       else
-        service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+        refresh()
       if (updated && NotificationLogic.popupRowChanged(snapshot, updated)) {
         Object.assign(snapshot, updated)
         service.persistPopupFile(snapshot)
@@ -1184,11 +648,8 @@ Item {
       delete service.liveRefs[snapshot.originalId]
       delete service.liveKeys[snapshot.originalId]
       var closedKey = NotificationLogic.imageStem(snapshot)
-      service.senderWithdrew(closedKey)
       // The center's buttons for this notification are gone with its sender.
-      if (service.retainedHistory[closedKey])
-        service.centerActionsChanged()
-      delete service.retainedHistory[closedKey]
+      service.dropRetained(closedKey)
       // Action labels are primitives; remove them when their live callback dies.
       // A card on screen stays (without them); one still waiting in the overflow
       // queue never shows once the sender withdrew it (CloseNotification), and
@@ -1218,6 +679,7 @@ Item {
         writeSilenced(notification, snapshot)
         return
       }
+      dropRetained(liveKeys[snapshot.originalId])
       delete liveRefs[snapshot.originalId]
       delete liveKeys[snapshot.originalId]
       notification.tracked = false
@@ -1226,7 +688,6 @@ Item {
 
     // A full persistence queue only costs restart survival; the popup still shows.
     persistPopupFile(snapshot)
-    watchForUpdates(notification, snapshot)
     // Qt.callLater avoids "QV4::Object::insertMember" crashes when a
     // Repeater is mid-incubation while we mutate its model.
     insertPending = true
@@ -1238,7 +699,7 @@ Item {
       // An update that arrived while the insert was deferred found no row to
       // write to, and a property that already changed will not change again.
       // Reading the object once the row exists catches up on it.
-      service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+      refresh()
       service.scheduleRebuild()
     })
   }
@@ -1249,7 +710,10 @@ Item {
   // object without a second onNotification — releasing on a stale snapshot
   // would drop it. Each catch-up write reuses the original file identity.
   function writeSilenced(notification, written) {
+    var writtenKey = NotificationLogic.imageStem(written)
     writeHistoryFile(written, function (ok) {
+      if (service.liveRefs[written.originalId] === notification && service.liveKeys[written.originalId] !== writtenKey)
+        return
       // A rejected/cancelled job is terminal; never enqueue a catch-up retry on overload.
       if (!ok) {
         service.releaseSilenced(notification, written.originalId)
@@ -1261,18 +725,18 @@ Item {
           service.rejectNotification(notification, "Notification update exceeds sender limits")
           return
         }
-        updated = NotificationLogic.replacementSnapshot(notification, written.originalId, written.timestamp)
+        if (service.liveRefs[written.originalId] !== notification)
+          return
+        updated = service.centerSnapshot(notification, NotificationLogic.replacementSnapshot(notification, written.originalId, written.timestamp))
       } catch (e) {
         // Torn down by the server while the write was queued.
       }
-      if (updated && NotificationLogic.popupRowChanged(written, updated)) {
+      if (updated && (written.actionRevision !== updated.actionRevision || NotificationLogic.popupRowChanged(written, updated))) {
         service.writeSilenced(notification, updated)
         return
       }
-      if (service.retainHistoryAction(written, notification)) {
-        service.watchForUpdates(notification, written)
+      if (service.retainHistoryAction(written, notification))
         return
-      }
       service.releaseSilenced(notification, written.originalId)
     })
   }
@@ -1284,7 +748,6 @@ Item {
       dropRetained(liveKeys[originalId])
       delete liveKeys[originalId]
       delete liveRefs[originalId]
-      Qt.callLater(checkApproval)
     }
     try {
       notification.tracked = false
@@ -1326,25 +789,105 @@ Item {
   // object — deliberately, since the object itself must stay out of the model
   // — so nothing reaches the screen until we copy it again.
   function watchForUpdates(notification, snapshot) {
+    var separated = false
     function refresh() {
-      service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp)
+      const firstWrite = separated
+      separated = false
+      const key = NotificationLogic.imageStem(snapshot)
+      service.refreshPopup(notification, snapshot.originalId, snapshot.timestamp, firstWrite)
+      const write = service.replacementWrites[key]
+      if (write && !write.queued && !write.pending && service.liveRefs[snapshot.originalId] === notification)
+        write.observers.forEach(notify => notify(false))
     }
     // The server writes an update one property at a time and signals each
     // one. Refresh once, after the last: the sender limits then judge the
     // whole update, so a refused one leaves no part of it on the card or on
     // disk. Qt.callLater runs the same function once per event loop turn.
     function refreshAfterUpdate() {
+      if (service.liveRefs[snapshot.originalId] !== notification)
+        return
+      const key = service.liveKeys[snapshot.originalId]
+      const timestamp = service.timestampForReplacement(snapshot)
+      if (timestamp !== snapshot.timestamp) {
+        separated = true
+        snapshot.timestamp = timestamp
+        service.separateHandlingReplacement(snapshot, key)
+      }
+      delete service.centerSources[key]
+      service.centerActionsChanged()
+      service.invalidateReplacementWrite(service.liveKeys[snapshot.originalId])
       Qt.callLater(refresh)
     }
 
+    // Quickshell also updates the text on existing NotificationAction objects.
+    var watched = new WeakSet()
+    function watchLabels() {
+      var actions = notification.actions
+      if (actions.length > 32)
+        return
+      for (let j = 0; j < actions.length; j++) {
+        const action = actions[j]
+        if (!watched.has(action)) {
+          watched.add(action)
+          action.textChanged.connect(refreshAfterUpdate)
+        }
+      }
+    }
+    watchLabels()
+    notification.actionsChanged.connect(watchLabels)
     for (var i = 0; i < updateSignals.length; i++) {
       var signal = notification[updateSignals[i]]
       if (signal && typeof signal.connect === "function")
         signal.connect(refreshAfterUpdate)
     }
+    return refresh
   }
 
-  function refreshPopup(notification, originalId, timestamp) {
+  // A queued forget owns its keys through the helper's durable journal write.
+  function timestampForReplacement(snapshot) {
+    const key = NotificationLogic.imageStem(snapshot)
+    function owns(job, candidate) {
+      return job?.forgetKeys?.includes(candidate)
+    }
+    if (!owns(runningJob, key) && !popupFileQueue.some(job => owns(job, key)))
+      return snapshot.timestamp
+    const id = snapshot.originalId
+    let timestamp = Math.max(actionNow(), snapshot.timestamp + 1)
+    let next = timestamp + "-" + id
+    while (handledKeys[next] || liveKeys[id] === next || replacementWrites[next] || owns(runningJob, next) || popupFileQueue.some(job => owns(job, next))) {
+      timestamp++
+      next = timestamp + "-" + id
+    }
+    // Groups may overlap while an older action is still in the queue.
+    function wait(job) {
+      if (owns(job, key) && job.waitForWrite)
+        job.waitForWrite(next)
+    }
+    wait(runningJob)
+    popupFileQueue.forEach(wait)
+    return timestamp
+  }
+
+  function separateHandlingReplacement(snapshot, oldKey) {
+    const id = snapshot.originalId
+    const key = NotificationLogic.imageStem(snapshot)
+    liveKeys[id] = key
+    for (let i = 0; i < popupModel.count; i++) {
+      const row = popupModel.get(i)
+      if (NotificationLogic.imageStem(row) !== oldKey)
+        continue
+      forgetNormalizedImages(row)
+      popupQueue.retire(oldKey)
+      popupModel.setProperty(i, "timestamp", snapshot.timestamp)
+      return
+    }
+    // A silenced notification can receive the click before its first write
+    // acknowledges. Its replacement still belongs in history.
+    retainedHistory[key] = Object.assign({}, snapshot)
+    delete retainedHistory[oldKey]
+  }
+
+  function refreshPopup(notification, originalId, timestamp, firstWrite) {
     if (service.liveRefs[originalId] === notification && NotificationLogic.hasRawImage(notification)) {
       detachRawNotification(notification)
       return
@@ -1368,13 +911,17 @@ Item {
       return
     }
 
+    centerSnapshot(notification, updated)
     var roles = NotificationLogic.popupRoles()
     for (var i = 0; i < popupModel.count; i++) {
       var row = popupModel.get(i)
       if (!row || row.originalId !== originalId || row.timestamp !== timestamp)
         continue
-      if (!NotificationLogic.popupRowChanged(row, updated))
+      if (firstWrite)
+        delete retainedHistory[NotificationLogic.imageStem(updated)]
+      if (!firstWrite && !replacementWrites[NotificationLogic.imageStem(updated)] && row.actionRevision === updated.actionRevision && !NotificationLogic.popupRowChanged(row, updated))
         return
+      popupModel.setProperty(i, "actionRevision", updated.actionRevision)
       for (var r = 0; r < roles.length; r++)
         popupModel.setProperty(i, roles[r], updated[roles[r]])
       // The file name is the timestamp and id this popup was persisted under,
@@ -1386,26 +933,15 @@ Item {
       return
     }
     var key = String(timestamp) + "-" + String(originalId)
-    if (retainedHistory[key] && NotificationLogic.popupRowChanged(retainedHistory[key], updated)) {
+    if (firstWrite) {
+      delete retainedHistory[key]
+      writeSilenced(notification, updated)
+      return
+    }
+    if (retainedHistory[key] && (replacementWrites[key] || retainedHistory[key].actionRevision !== updated.actionRevision || NotificationLogic.popupRowChanged(retainedHistory[key], updated))) {
       retainedHistory[key] = updated
       writeHistoryFile(updated)
-      checkApproval()
     }
-  }
-
-  // An in-place update restarts the card's display time, and with it the
-  // deadline a restart judges a card by that showed after waiting. An update
-  // that no longer expires (e.g. now critical) drops that deadline, or a
-  // restart after it would archive the card. A waiting card's clock has not
-  // started; the rebuild clears its lifetime again.
-  function restartLifetime(key, duration) {
-    lifetimes[key] = duration
-    if (!shownKeys[key] && !shownDeadlines[key])
-      return
-    if (duration > 0)
-      shownDeadlines[key] = Date.now() + duration
-    else
-      delete shownDeadlines[key]
   }
 
   function retainHistoryAction(row, notification) {
@@ -1439,22 +975,11 @@ Item {
     return !!retainedHistory[key]
   }
 
-  // Forget the center's copy of a live notification's actions; the center
-  // is told and an open prompt for it closes (centerActionsChanged).
-  function dropRetained(key) {
-    if (!retainedHistory[key])
-      return
-    delete retainedHistory[key]
-    centerActionsChanged()
-  }
-
   function releaseHistoryAction(key) {
     var row = retainedHistory[key] || {
       originalId: Number(key.split("-")[1])
     }
-    if (retainedHistory[key])
-      centerActionsChanged()
-    delete retainedHistory[key]
+    dropRetained(key)
     if (liveKeys[row.originalId] !== key)
       return
     var ref = liveRefs[row.originalId]
@@ -1466,6 +991,15 @@ Item {
     } catch (e) {
       console.warn("foamy.notifications: retained notification already closed")
     }
+  }
+
+  // Forget a retained live action and tell the center when the set changed.
+  function dropRetained(key) {
+    if (!retainedHistory[key] && !centerSources[key])
+      return
+    delete centerSources[key]
+    delete retainedHistory[key]
+    centerActionsChanged()
   }
 
   function releaseHistoryKeys(keys) {
@@ -1536,67 +1070,13 @@ Item {
       // would silently kill a restored critical alert on an unrelated ping.
       if (isRestoredRow(row))
         continue
-      var key = NotificationLogic.imageStem(row)
-      if (shownKeys[key])
-        place = {
-          shown: true,
-          rank: displayRanks[key],
-          since: shownSince[key]
-        }
-      else if (!place && waitingKeys[key])
-        place = {
-          shown: false,
-          arrival: arrivals[key] !== undefined ? arrivals[key] : Number(row.timestamp),
-          waitingSince: waitingSince[key],
-          held: !!heldKeys[key],
-          released: !!releasedKeys[key]
-        }
-      forgetPlacement(key)
+      place = popupQueue.takePlace(row, place)
       if (NotificationLogic.popupFileName(row) !== keepFileName)
         deletePopupFileFor(row)
       forgetNormalizedImages(row, NotificationLogic.popupFileName(row) === keepFileName)
       popupModel.remove(i)
     }
     return place
-  }
-
-  // A replacement updates the card it replaces in place: it keeps that card's
-  // spot on screen, or its turn in the overflow queue (held while hovered too).
-  function inheritPlace(snapshot, place) {
-    if (!place)
-      return
-    var key = NotificationLogic.imageStem(snapshot)
-    if (place.shown) {
-      shownKeys[key] = true
-      if (place.rank !== undefined)
-        displayRanks[key] = place.rank
-      if (place.since !== undefined)
-        shownSince[key] = place.since
-      return
-    }
-    waitingKeys[key] = true
-    arrivals[key] = place.arrival
-    if (place.waitingSince !== undefined)
-      waitingSince[key] = place.waitingSince
-    if (place.held)
-      heldKeys[key] = true
-    if (place.released)
-      releasedKeys[key] = true
-    persistPopupFile(snapshot)
-  }
-
-  // Overflow-queue state of a card that left popupModel.
-  function forgetPlacement(key) {
-    delete shownKeys[key]
-    delete waitingKeys[key]
-    delete shownDeadlines[key]
-    delete arrivals[key]
-    delete waitingSince[key]
-    delete displayRanks[key]
-    delete shownSince[key]
-    delete replayKeys[key]
-    delete heldKeys[key]
-    delete releasedKeys[key]
   }
 
   function dismissPopup(index) {
@@ -1614,17 +1094,13 @@ Item {
     var row = Object.assign({}, group)
     var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
-    busy[row.key] = true
+    busy[row.key] = keys.length > 1 ? keys : true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
     // Commit removal before closing so queued writes cannot restore the group.
     // Closing never invokes a sender action or the app-focus fallback.
     commitHandled(row, keys)
-  }
-
-  function expirePopup(index) {
-    removePopup(index, "expire")
   }
 
   function removePopup(index, reason) {
@@ -1637,7 +1113,7 @@ Item {
     // may meanwhile belong to a fresh notification — resolving liveRefs by
     // id would dismiss that unrelated notification at the server.
     var restored = isRestoredRow(entry)
-    var ref = !restored && originalId >= 0 ? liveRefs[originalId] : null
+    var ref = !restored && originalId >= 0 && liveKeys[originalId] === NotificationLogic.imageStem(entry) ? liveRefs[originalId] : null
     // The popup is leaving the screen — for any reason — so its file must not
     // survive to the next shell restart. It becomes the newest history entry
     // instead. Rows that never had a file (a history replay, the empty-history
@@ -1647,13 +1123,9 @@ Item {
       // A history replay row came from history and has no popup file to move.
       if (reason !== "handled" && !handledKeys[key] && !replayKeys[key])
         archivePopupFileFor(entry)
-      delete lifetimes[key]
       if (restored)
         delete restoredPopups[NotificationLogic.popupFileName(entry)]
-      // A card leaving the screen frees room: let the screen-space limit try one more.
-      if (shownKeys[key])
-        fitRetry = true
-      forgetPlacement(key)
+      popupQueue.retire(key)
     }
     var retained = ref && (reason === "expire" || reason === "dismiss") && retainHistoryAction(entry, ref)
     popupModel.remove(index)
@@ -1698,158 +1170,126 @@ Item {
     return false
   }
 
-  // What the older IPC names (invokeDefault, invokeCenterAction) answer.
-  function olderCenterResult(result) {
-    return result === "checking" || result === "approval" ? "invoked" : result
-  }
-
-  function invokeCenterDefault(key) {
-    if (!/^[0-9]+-[0-9]+$/.test(key))
-      return "invalid"
-    if (busyKeys[key])
-      return "busy"
-    // The center may use live actions only within centerActionLifetime of
-    // arrival, a card still on screen included (centerRow, centerActions).
-    if (!(actionNow() - Number(key.split("-")[0]) < centerActionLifetime))
-      return "unavailable"
-    // Resolve only current live rows by full identity; archived IDs can be reused.
-    for (var i = 0; i < popupModel.count; i++) {
-      var row = Object.assign({}, popupModel.get(i))
-      if (NotificationLogic.imageStem(row) !== key || isRestoredRow(row))
-        continue
-      // Only the current native identity may delegate its command. Restored
-      // and archived command vectors never cross the center's click boundary.
-      // The command goes through the approval gate: "approval" when the user
-      // must answer the prompt first.
-      var ref = liveKeys[row.originalId] === key ? liveRefs[row.originalId] : null
-      row.key = key
-      if (ref && ref.tracked && commandRequest("center", row, [key], "default", 0))
-        return runCommand(commandRequest("center", row, [key], "default", 0), "")
-      if (siteRowFocus(row, key))
-        return "invoked"
-      if (!invokeLiveAction(row, "default"))
-        return "unavailable"
-      var busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      // Use normal handling to remove the popup and its persisted copy as well.
-      commitHandled(row, [key])
-      return "invoked"
-    }
-    var retained = centerRow(key)
-    if (!retained)
-      return "unavailable"
-    retained.key = key
-    // A retained click command came from this live notification, not a file.
-    var retainedRequest = commandRequest("center", retained, [key], "default", 0)
-    if (retainedRequest)
-      return runCommand(retainedRequest, "")
-    if (siteRowFocus(retained, key))
-      return "invoked"
-    if (invokeLiveAction(retained, "default")) {
-      var busy = Object.assign({}, busyKeys)
-      busy[key] = true
-      busyKeys = busy
-      commitHandled(retained, [key])
-      return "invoked"
-    }
-    return "unavailable"
-  }
-
-  // The center's click on a browser notification that names its site: the
-  // site's app window (focusSiteWindow), else what a popup click does
-  // (activateSender): the sender's live callback, else the helper's app
-  // focus. The center has its answer ("invoked") already; Foamy reports
-  // `handled`, or clears busy (with the popup's error) so the row can be
-  // clicked again.
-  function siteRowFocus(row, key) {
-    if (!siteFocusCandidate(row))
+  // Take the callback objects as well as their display data. A replacement can
+  // keep the same identifiers, labels and argv while changing the native owner.
+  function centerSourceMatches(source, notification, row) {
+    if (!source || source.owner !== notification || NotificationLogic.popupRowChanged(source.row, row))
       return false
-    // Busy first: every completion below clears it, and must not be overwritten.
-    var busy = Object.assign({}, busyKeys)
-    busy[key] = true
-    busyKeys = busy
-    focusSiteWindow(row, function () {
-      service.commitHandled(row, [key])
-    }, function () {
-      service.activateSender(row, [key], "default")
+    var actions = notification.actions
+    return actions.length === source.callbacks.length && source.callbacks.every(function (callback, index) {
+      return callback === actions[index]
     })
-    return true
   }
 
-  // The center's view of a notification's actions: a current popup with its
-  // tracked native identity, or a retained one, and only within
-  // centerActionLifetime of its arrival. Restored and archived rows never
-  // qualify. A copy, so the caller can add `key`.
-  function centerRow(key) {
-    if (!/^[0-9]+-[0-9]+$/.test(key) || !(actionNow() - Number(key.split("-")[0]) < centerActionLifetime))
-      return null
-    for (var i = 0; i < popupModel.count; i++) {
-      var row = popupModel.get(i)
-      if (NotificationLogic.imageStem(row) !== key)
-        continue
-      if (isRestoredRow(row) || liveKeys[row.originalId] !== key)
-        return null
-      var ref = liveRefs[row.originalId]
-      return ref && ref.tracked ? Object.assign({}, row) : null
-    }
-    var retained = retainedHistory[key]
-    if (!retained || liveKeys[retained.originalId] !== key)
-      return null
-    var live = liveRefs[retained.originalId]
-    return live && live.tracked ? Object.assign({}, retained) : null
+  function centerSnapshot(notification, row) {
+    var key = NotificationLogic.imageStem(row)
+    var source = centerSources[key]
+    if (!centerSourceMatches(source, notification, row)) {
+      const actionable = row.execArgv || row.execActions || notification.actions.length || siteFocusCandidate(row)
+      row.actionRevision = actionable ? actionEpoch + "." + (++actionSequence).toString(36) : ""
+      source = {
+        owner: notification,
+        callbacks: Array.from(notification.actions),
+        row: Object.assign({}, row)
+      }
+      centerSources[key] = source
+      centerActionsChanged()
+    } else
+      row.actionRevision = source.row.actionRevision
+    return row
   }
 
-  // The buttons a card draws, minus what only the card can do (codes, links):
-  // --action buttons, then the sender's actions (settings last).
+  // Check the native source at dispatch, even before a grouped change has
+  // signalled every property or the deferred refresh has copied the new row.
+  function centerActionStatus(key, revision) {
+    if (!/^[0-9]{1,16}-[0-9]{1,10}$/.test(key) || typeof revision !== "string" || revision.length > 128 || /[^A-Za-z0-9._-]/.test(revision))
+      return "invalid"
+    var id = Number(key.split("-")[1])
+    var ref = liveRefs[id]
+    if (handledKeys[key] || liveKeys[id] !== key || !ref || !ref.tracked || !(actionNow() - Number(key.split("-")[0]) < centerActionLifetime))
+      return revision ? "stale" : "unavailable"
+    var source = centerSources[key]
+    if (!source || !NotificationLogic.notificationWithinLimits(ref) || NotificationLogic.hasRawImage(ref) || !centerSourceMatches(source, ref, NotificationLogic.replacementSnapshot(ref, id, source.row.timestamp)))
+      return "stale"
+    if (!revision)
+      return source.row.actionRevision ? "stale" : "unavailable"
+    return source.row.actionRevision === revision ? "" : "stale"
+  }
+
+  // The buttons a card draws, minus what only the card can do (codes, links).
   function centerButtons(row) {
     return NotificationLogic.deeds(row, null).filter(function (deed) {
       return deed.kind === "exec" || deed.kind === "action"
     })
   }
 
-  // `centerActions`: { key: [label, …] } for every notification whose buttons
-  // the center may still press.
+  // Each active group owns all of its member keys until its own operation settles.
+  function centerActionBusy(key) {
+    return !!busyKeys[key] || Object.values(busyKeys).some(owner => Array.isArray(owner) && owner.includes(key))
+  }
+
   function centerActionList() {
     expireCenterActions()
     var out = {}
-    var keys = []
-    for (var i = 0; i < popupModel.count; i++)
-      keys.push(NotificationLogic.imageStem(popupModel.get(i)))
-    keys = keys.concat(Object.keys(retainedHistory))
-    for (var k = 0; k < keys.length; k++) {
-      var key = keys[k]
-      if (out[key] || busyKeys[key] || handledKeys[key])
+    var now = actionNow()
+    for (const key in centerSources) {
+      const row = centerSources[key].row
+      if (!row.actionRevision || centerActionBusy(key) || handledKeys[key] || !(now - row.timestamp < centerActionLifetime))
         continue
-      var row = centerRow(key)
-      var buttons = row ? centerButtons(row) : []
-      if (buttons.length)
-        out[key] = buttons.map(function (deed) {
+      out[key] = {
+        revision: row.actionRevision,
+        labels: centerButtons(row).map(function (deed) {
           return String(deed.text).slice(0, 80)
         })
+      }
     }
     return out
   }
 
-  // A center button: its index in `centerActions`. Runs like the card's button:
-  // a command through the approval gate ("approval" opens the prompt).
-  function invokeCenterAction(key, index) {
-    if (!/^[0-9]+-[0-9]+$/.test(key) || !/^[0-9]{1,2}$/.test(index))
+  function invokeCenterDefault(key, revision) {
+    return invokeCenterAction(key, null, revision)
+  }
+
+  function invokeCenterAction(key, index, revision) {
+    if (index !== null && (!/^[0-9]{1,2}$/.test(index) || !revision))
       return "invalid"
-    if (busyKeys[key])
+    var status = centerActionStatus(key, revision)
+    if (status)
+      return status === "unavailable" && centerActionBusy(key) ? "busy" : status
+    if (centerActionBusy(key))
       return "busy"
-    var row = centerRow(key)
-    var deed = row ? centerButtons(row)[Number(index)] : null
-    if (!deed)
-      return "unavailable"
+    var row = Object.assign({}, centerSources[key].row)
     row.key = key
-    if (deed.kind === "exec")
-      return runCommand(commandRequest("center", row, [key], "exec", Number(deed.value)), "")
-    if (!invokeLiveAction(row, deed.value))
+    var deed = index === null ? null : centerButtons(row)[Number(index)]
+    if (index !== null && !deed)
       return "unavailable"
-    var busyAction = Object.assign({}, busyKeys)
-    busyAction[key] = true
-    busyKeys = busyAction
+    var argv = index === null ? NotificationLogic.parseExecArgv(row.execArgv) : null
+    if (deed && deed.kind === "exec")
+      argv = NotificationLogic.parseExecActions(row.execActions)[Number(deed.value)].argv
+    var busy = Object.assign({}, busyKeys)
+    busy[key] = true
+    busyKeys = busy
+    if (argv) {
+      return commitHandled(row, [key], function () {
+        Util.execArgv(argv)
+      }) ? "invoked" : "failed"
+    }
+    function stillCurrent() {
+      if (!service.centerActionStatus(key, revision))
+        return true
+      service.finishAction(key, "")
+      return false
+    }
+    if (!deed && focusSiteWindow(row, function () {
+      service.commitHandled(row, [key])
+    }, function () {
+      service.activateSender(row, [key], "default", stillCurrent)
+    }, stillCurrent))
+      return "invoked"
+    if (!invokeLiveAction(row, deed ? deed.value : "default")) {
+      finishAction(key, "")
+      return "unavailable"
+    }
     commitHandled(row, [key])
     return "invoked"
   }
@@ -1863,11 +1303,9 @@ Item {
     })
   }
 
-  // The center re-reads `centerActions` when told; one poke per batch.
+  // The center re-reads `centerActionsV2` when told; one poke per batch.
   property bool centerActionsPoke: false
   function centerActionsChanged() {
-    // A released retained notification takes its open prompt with it.
-    Qt.callLater(checkApproval)
     if (!centerEnabled || centerActionsPoke)
       return
     centerActionsPoke = true
@@ -1885,8 +1323,7 @@ Item {
 
   // Run the popup's click action, then dismiss. Omarchy's own toasts carry the
   // action as an argv vector in the `execArgv` role (see execArgvFromHints),
-  // which the persistence files preserve, so restored toasts stay clickable;
-  // it runs through the approval gate (runCommand).
+  // which the persistence files preserve, so restored toasts stay clickable.
   // Third-party clients register a libnotify action under the canonical
   // identifier "default" instead; that one only works while the sender is live.
   function activateGroup(group, identifier) {
@@ -1896,18 +1333,21 @@ Item {
       dismissGroup(group, false)
       return
     }
-    var request = identifier === "default" ? commandRequest("popup", group, group.keys, "default", 0) : null
-    if (request) {
-      runCommand(request, "")
-      return
-    }
     var row = Object.assign({}, group)
     var keys = group.keys.slice()
     var busy = Object.assign({}, busyKeys)
-    busy[row.key] = true
+    busy[row.key] = keys.length > 1 ? keys : true
     busyKeys = busy
     actionErrors = ({})
     lastError = ""
+    var argv = identifier === "default" ? NotificationLogic.parseExecArgv(row.execArgv) : null
+    if (argv) {
+      // Shell commands can restart Quickshell. Persist handling before launching them.
+      commitHandled(row, keys, function () {
+        Util.execArgv(argv)
+      })
+      return
+    }
     if (identifier === "default" && focusSiteWindow(row, function () {
       service.commitHandled(row, keys)
     }, function () {
@@ -1918,7 +1358,7 @@ Item {
   }
 
   // The sender's own action, else app focus. activateGroup has set the card busy.
-  function activateSender(row, keys, identifier) {
+  function activateSender(row, keys, identifier, stillCurrent) {
     var invoked = invokeLiveAction(row, identifier)
     if (invoked)
       commitHandled(row, keys)
@@ -1929,6 +1369,8 @@ Item {
         body: row.body,
         mappings: preferences.browserMappings
       }, function (ok, out, reason) {
+        if (stillCurrent && !stillCurrent())
+          return
         if (ok && String(out).trim() === "none") {
           // A sender without a window (a screenshot tool, a script) has nothing to open.
           // The click closes the card like X, so the center still keeps it.
@@ -1939,6 +1381,8 @@ Item {
         else
           // Failed focus must leave both popup persistence and center history retryable.
           service.finishAction(row.key, service.helperUnavailable ? FoamyNative.UNAVAILABLE_TEXT : reason === "browser" ? "Could not identify the window. Configure browserMappings or dismiss this popup." : "Could not focus the sending app. Open it yourself or dismiss this popup.")
+      }, null, false, {
+        stillCurrent: stillCurrent
       })
     } else
       finishAction(row.key, "This action is no longer available.")
@@ -1974,7 +1418,7 @@ Item {
   }
   // Each pattern is one argv entry, never shell text. False (nothing started)
   // for any other sender.
-  function focusSiteWindow(row, onFocused, onMiss) {
+  function focusSiteWindow(row, onFocused, onMiss, stillCurrent) {
     if (!siteFocusCandidate(row))
       return false
     var host = BrowserIdentity.hostname(row)
@@ -2001,6 +1445,8 @@ Item {
         return
       }
       proc.done = function (focused) {
+        if (stillCurrent && !stillCurrent())
+          return
         if (focused)
           onFocused()
         else
@@ -2043,10 +1489,53 @@ Item {
   }
 
   function commitHandled(row, keys, beforeDismiss) {
-    enqueueHelperJob("forget", {
+    // A command may restart the shell. If any of its rows is replaced, wait
+    // for the first write of each replacement as well as the old forget.
+    const waiting = new Map()
+    let forgotten = false
+    function release() {
+      waiting.forEach(function (write, key) {
+        write.observers.delete(written)
+        if (!write.observers.size)
+          delete service.replacementWrites[key]
+      })
+      waiting.clear()
+    }
+    function written(ok) {
+      if (!ok) {
+        release()
+        beforeDismiss = null
+        service.reportPersistenceError("Could not save the replacement notification before launching the action.")
+        return
+      }
+      if (!forgotten || !beforeDismiss || Array.from(waiting.values()).some(write => !write.saved))
+        return
+      const launch = beforeDismiss
+      beforeDismiss = null
+      release()
+      launch()
+    }
+    function waitForWrite(key) {
+      let write = service.replacementWrites[key]
+      if (!write) {
+        write = {
+          version: 0,
+          pending: 0,
+          queued: false,
+          saved: false,
+          observers: new Set()
+        }
+        service.replacementWrites[key] = write
+      }
+      waiting.set(key, write)
+      write.observers.add(written)
+    }
+    return enqueueHelperJob("forget", {
       keys: keys
     }, function (ok) {
       if (!ok) {
+        release()
+        beforeDismiss = null
         service.finishAction(row.key, "Could not remove this notification from history. Try again.")
         return
       }
@@ -2057,13 +1546,23 @@ Item {
       })
       service.pruneHandledKeys()
       service.notifyCenter(keys)
-      if (beforeDismiss)
-        beforeDismiss()
+      forgotten = true
+      written(true)
+      if (waiting.size) {
+        // A withdrawn update can have no writer after its deferred refresh.
+        Qt.callLater(function () {
+          if (Array.from(waiting.values()).some(write => !write.queued && !write.pending))
+            written(false)
+        })
+      }
       service.removeKeys(keys, "handled")
       keys.forEach(function (key) {
         service.releaseHistoryAction(key)
       })
       service.finishAction(row.key, "")
+    }, null, false, {
+      forgetKeys: keys,
+      waitForWrite: beforeDismiss ? waitForWrite : null
     })
   }
 
@@ -2109,6 +1608,11 @@ Item {
     else
       delete errors[key]
     actionErrors = errors
+    // An update received while this key was busy still needs to reach its row.
+    var id = Number(key.split("-")[1])
+    if (!centerSources[key] && liveKeys[id] === key && liveRefs[id] && !handledKeys[key])
+      refreshPopup(liveRefs[id], id, Number(key.split("-")[0]))
+    centerActionsChanged()
     // A busy card kept its slot (planStack pins it); a waiting critical may take it now.
     scheduleRebuild()
   }
@@ -2186,15 +1690,53 @@ Item {
     return true
   }
 
-  function enqueueHelperJob(op, data, done, replaceKey, historyWrite) {
-    return enqueuePopupJob({
+  property var replacementWrites: ({})
+
+  function invalidateReplacementWrite(key) {
+    const write = replacementWrites[key]
+    if (write) {
+      write.version++
+      write.queued = false
+      write.saved = false
+    }
+  }
+
+  function enqueueHelperJob(op, data, done, replaceKey, historyWrite, options) {
+    const write = op === "write" && replacementWrites[replaceKey]
+    if (write) {
+      // An earlier disk acknowledgement cannot release a shell-restarting
+      // command after a later update has been observed or queued.
+      const version = ++write.version
+      write.pending++
+      write.queued = true
+      write.saved = false
+      const previous = done
+      done = function (ok, out, reason) {
+        try {
+          if (previous)
+            previous(ok, out, reason)
+        } finally {
+          write.pending--
+          if (write.version === version) {
+            write.saved = ok
+            write.observers.forEach(notify => notify(ok))
+          } else if (!write.pending && !write.queued && write.observers.size) {
+            Qt.callLater(function () {
+              if (!write.pending && !write.queued)
+                write.observers.forEach(notify => notify(false))
+            })
+          }
+        }
+      }
+    }
+    return enqueuePopupJob(Object.assign({
       op: op,
       payload: JSON.stringify(data || {}),
       done: done || null,
       replaceKey: replaceKey || "",
       historyWrite: !!historyWrite,
       writeKey: op === "write" ? (replaceKey || "") : ""
-    })
+    }, options))
   }
 
   function cancelPendingWrites(keys, historyOnly) {
@@ -2248,6 +1790,10 @@ Item {
     }
     var job = popupFileQueue[0]
     popupFileQueue = popupFileQueue.slice(1)
+    if (job.stillCurrent && !job.stillCurrent()) {
+      runNextPopupFileJob()
+      return
+    }
     job.id = ++nextJobId
     runningJob = job
     runningImageWrite = job.op === "write" && !!job.replaceKey && !job.historyWrite
@@ -2268,8 +1814,8 @@ Item {
     var job = runningJob
     if (!job || reply.id !== job.id)
       return
-    runningJob = null
     helperJobDeadline.stop()
+    runningJob = null
     var ok = reply.ok === true
     var out = String(reply.out || "")
     if (!ok) {
@@ -2295,10 +1841,8 @@ Item {
     runNextPopupFileJob()
   }
 
-  // The longest the job in flight may take. The helper bounds its own work
-  // (Hyprland 3 s, an image 7 s, the approvals lock 2 s); a job past this
-  // hangs, and everything queued behind it (a save, a "handled" record)
-  // would wait for ever.
+  // A timed-out helper may still answer after TERM. Ignore it, wait for the
+  // process to stop, and use KILL if it does not finish within one second.
   property bool helperStopping: false
   Timer {
     id: helperKillDeadline
@@ -2312,9 +1856,6 @@ Item {
     interval: service.helperJobDeadlineMs
     onTriggered: service.helperJobLate()
   }
-  // The job in flight passed its deadline: stop the helper. Its exit fails
-  // that job once (helperProc.onExited: a save shows as not saved, and
-  // Always allow then runs nothing), and the restart runs what waits.
   function helperJobLate() {
     if (!runningJob || !helperProc.running)
       return
@@ -2404,7 +1945,7 @@ Item {
         placed.waitingSince = waitingSince[key]
     } else if (shownDeadlines[key] > 0)
       placed.deadline = shownDeadlines[key]
-    var safeSnapshot = Features.redact(placed)
+    var safeSnapshot = Features.redact(placed, centerSources[key]?.row.actionRevision)
     var persistable = NotificationLogic.persistablePopup(safeSnapshot, imagesDir)
     var version = ++nextImageWriteVersion
     var accepted = enqueueHelperJob("write", {
@@ -2504,7 +2045,7 @@ Item {
         done(true)
       return
     }
-    var persistable = NotificationLogic.persistablePopup(Features.redact(entry), imagesDir)
+    var persistable = NotificationLogic.persistablePopup(Features.redact(entry, centerSources[NotificationLogic.imageStem(entry)]?.row.actionRevision), imagesDir)
     return enqueueHelperJob("write", {
       entry: persistable.entry,
       copies: persistable.copies,
@@ -2659,13 +2200,23 @@ Item {
       // that has since been handed their old id.
       service.restoredPopups[NotificationLogic.popupFileName(rows[i])] = true
       // A replay shows what fits and never queues (planStack canWait).
-      service.replayKeys[NotificationLogic.imageStem(rows[i])] = true
+      popupQueue.restorePlacement(NotificationLogic.imageStem(rows[i]), 0, true)
       rows[i].actionsJson = "[]"
       popupModel.append(rows[i])
     }
   }
 
+  // Popup files restored at startup: every queued card plus the visible ones.
+  readonly property int restoreLimit: 200
+  // The store can finish reading before either policy file. Keep its single
+  // bounded reply until waiting cards can be placed with the saved policies.
+  property string pendingPopupRestore: ""
+
   function restorePopups(raw) {
+    if (!deliveryReady) {
+      pendingPopupRestore = raw
+      return
+    }
     var entries = NotificationLogic.parsePopupFiles(raw, NotificationUrgency.Normal)
     var now = Date.now()
     var live = [], waiting = {}
@@ -2698,7 +2249,7 @@ Item {
       // an absolute deadline so a second restart while the toast is still
       // on screen judges it by the reset clock, not the original timestamp.
       if (duration > 0) {
-        shownDeadlines[key] = now + duration
+        popupQueue.setDisplayDeadline(key, duration, now)
         persistPopupFile(entry)
       }
       live.push(entry)
@@ -2732,11 +2283,7 @@ Item {
         service.restoredPopups[NotificationLogic.popupFileName(restored)] = true
         // Cards that were on screen stay; waiting ones wait again (planStack).
         var restoredKey = NotificationLogic.imageStem(restored)
-        if (waiting[restoredKey]) {
-          service.waitingKeys[restoredKey] = true
-          service.waitingSince[restoredKey] = waiting[restoredKey]
-        } else
-          service.shownKeys[restoredKey] = true
+        popupQueue.restorePlacement(restoredKey, waiting[restoredKey], false)
         popupModel.append(restored)
       }
     })
@@ -2822,7 +2369,6 @@ Item {
       if (!ok)
         service.reportPersistenceError("Could not prepare the notification state directory")
       service.settingsMigrated()
-      service.loadApprovals()
       service.sweepOrphanImages()
       service.enqueueHelperJob("read", {}, function (readOk, out) {
         if (readOk)
@@ -2991,10 +2537,6 @@ Item {
     }
   }
 
-  // A single clock owns expiry even when the same cards appear on several monitors.
-  property var displayGroups: []
-  property var lifetimes: ({})
-  property var hoveredKeys: ({})
   property var busyKeys: ({})
   property var actionErrors: ({})
   property var handledKeys: ({})
@@ -3005,7 +2547,6 @@ Item {
         service.releaseHistoryAction(key)
       })
   }
-  property bool rebuildPending: false
   property var pendingNotifications: []
   property var fullscreenMonitors: []
   property string pointerMonitor: ""
@@ -3016,320 +2557,104 @@ Item {
   readonly property var targetMonitors: Preferences.targetNames(preferences, screenNames, focusedMonitor, pointerMonitor)
   onTargetMonitorsChanged: scheduleRebuild()
 
-  function scheduleRebuild() {
-    if (rebuildPending)
-      return
-    rebuildPending = true
-    Qt.callLater(function () {
-      service.rebuildPending = false
-      service.rebuildGroups()
-    })
-  }
-
-  BrowserIcons {
-    id: browserIcons
+  PopupQueue {
+    id: popupQueue
+    popupModel: service.popupModel
+    preferences: service.preferences
     helper: service.helper
-    onUpdated: service.scheduleRebuild()
+    busyKeys: service.busyKeys
+    handledKeys: service.handledKeys
+    keyboardMode: service.keyboardMode
+    keyboardKey: service.keyboardKey
+    expanded: service.expanded
+    isQuiet: service.isQuiet
+    suppressForFullscreen: service.suppressForFullscreen
+    durationFor: service.durationFor
+    onRemoveRequested: (keys, reason) => service.removeKeys(keys, reason)
+    onPersistRequested: row => service.persistPopupFile(row)
   }
 
-  // ---------------------------------------------------- overflow queue
-  //
-  // At most visibleLimit cards show. The others stay in popupModel, with their
-  // popup files (marked `queued`), and wait for a slot: a card that leaves the
-  // screen (dismissed, expired, handled) makes room for the next. Which card
-  // shows, waits or goes first is NotificationLogic.planStack's priority:
-  // criticals first, the newest first (a newer one rotates the oldest back
-  // into the queue), then the other cards in arrival order, with one slot
-  // kept for those when visibleLimit is 2 or more. A non-critical card that
-  // waits preferences.maxWaitSec goes to history (waitingSince, waitAging).
-  // A waiting card's timer starts when it shows, and it joins the bottom of
-  // the stack, so the cards on screen (and the one under the pointer) do not
-  // move for it.
-  readonly property int queueLimit: 100
-  // Popup files restored at startup: every queued card plus the visible ones.
-  readonly property int restoreLimit: 200
-  readonly property int maxFitLimit: 10
-  // Keys of the cards on screen and of the waiting cards, as of the last rebuild.
-  property var shownKeys: ({})
-  property var waitingKeys: ({})
-  // Absolute display deadlines of cards that showed after waiting (restart survival).
-  property var shownDeadlines: ({})
-  // Arrival times that differ from a key's timestamp (a replacement keeps its turn).
-  property var arrivals: ({})
-  // When each waiting card started waiting (planStack waitingSince): a
-  // non-critical card that waits preferences.maxWaitSec goes to history, so no
-  // flood can keep a later card waiting for longer. Saved in its popup file.
-  property var waitingSince: ({})
-  // Rebuilds when the next waiting card reaches its maximum wait; stopped
-  // while no non-critical card waits.
-  Timer {
-    id: waitAging
-    repeat: false
-    onTriggered: service.scheduleRebuild()
-  }
-  // Stack order of the cards on screen (planStack ranks); higher is higher up.
-  property var displayRanks: ({})
-  property double rankTop: 0
-  property double rankBottom: 0
-  // When each card on screen showed (planStack since); the last shown waits first.
-  property var shownSince: ({})
-  property double sinceSeq: 0
-  // Rows a history replay showed; they never wait.
-  property var replayKeys: ({})
-  // The waiting cards' group keys, in queue order.
-  property var waitingGroups: []
-  // How many cards fit the screen height; lowered by a window's fitCards.
-  property int fitLimit: maxFitLimit
-  property bool fitRetry: false
-  readonly property int visibleLimit: Math.max(1, Math.min(preferences.maxVisible, fitLimit))
+  // Existing QML consumers bind to the service. Each alias refers to the queue's own state.
+  property alias displayGroups: popupQueue.displayGroups
+  property alias lifetimes: popupQueue.lifetimes
+  property alias hoveredKeys: popupQueue.hoveredKeys
+  property alias rebuildPending: popupQueue.rebuildPending
+  readonly property alias queueLimit: popupQueue.queueLimit
+  readonly property alias maxFitLimit: popupQueue.maxFitLimit
+  property alias shownKeys: popupQueue.shownKeys
+  property alias waitingKeys: popupQueue.waitingKeys
+  property alias shownDeadlines: popupQueue.shownDeadlines
+  property alias arrivals: popupQueue.arrivals
+  property alias waitingSince: popupQueue.waitingSince
+  property alias displayRanks: popupQueue.displayRanks
+  property alias rankTop: popupQueue.rankTop
+  property alias rankBottom: popupQueue.rankBottom
+  property alias shownSince: popupQueue.shownSince
+  property alias sinceSeq: popupQueue.sinceSeq
+  property alias replayKeys: popupQueue.replayKeys
+  property alias waitingGroups: popupQueue.waitingGroups
+  property alias fitLimit: popupQueue.fitLimit
+  property alias fitRetry: popupQueue.fitRetry
+  readonly property alias visibleLimit: popupQueue.visibleLimit
+  property alias pointerStacks: popupQueue.pointerStacks
+  readonly property alias pointerHolds: popupQueue.pointerHolds
+  property alias heldKeys: popupQueue.heldKeys
+  property alias heldCount: popupQueue.heldCount
+  property alias releasedKeys: popupQueue.releasedKeys
+  property alias holdMaxMs: popupQueue.holdMaxMs
+  readonly property alias anyTimed: popupQueue.anyTimed
+  readonly property alias smoothClock: popupQueue.smoothClock
 
-  // Hold while hovered, as stock 4.5 holds its deck (plugins/notifications/
-  // Service.qml, held and heldTooLong): while the pointer is over a stack, a
-  // new card, critical or not, waits in the queue instead of entering it, so
-  // nothing on screen moves under the pointer. When the pointer leaves, or
-  // holdMaxMs after the first card was held, the held cards show as the new
-  // arrivals they are: on top, newest first, criticals by planStack's rules.
-  // A held card's timer starts when it shows, like any waiting card's.
-  // NotificationLogic.heldArrivals decides which cards are held.
-  property var pointerStacks: []
-  readonly property bool pointerHolds: pointerStacks.length > 0
-  property var heldKeys: ({})
-  property int heldCount: 0
-  // Held cards let go, shown on the next rebuild as new arrivals (on top), not
-  // as cards from the queue (at the bottom).
-  property var releasedKeys: ({})
-  // Nothing waits forever: stock's 30 s. Tests shorten it.
-  property int holdMaxMs: 30000
-  Timer {
-    id: holdTooLong
-    interval: service.holdMaxMs
-    running: service.heldCount > 0
-    onTriggered: service.releaseHeld()
+  function scheduleRebuild() {
+    popupQueue.scheduleRebuild()
   }
 
-  // A stack window reports whether the pointer is over it.
-  function holdArrivals(stack, over) {
-    var next = pointerStacks.filter(function (item) {
-      return item !== stack
-    })
-    if (over)
-      next.push(stack)
-    if (next.length === pointerStacks.length && (!over || pointerStacks.indexOf(stack) >= 0))
-      return
-    pointerStacks = next
-    if (!pointerHolds)
-      releaseHeld()
+  function restartLifetime(key, duration) {
+    popupQueue.restartLifetime(key, duration)
   }
 
-  function releaseHeld() {
-    if (!heldCount)
-      return
-    for (var key in heldKeys)
-      releasedKeys[key] = true
-    heldKeys = ({})
-    heldCount = 0
-    scheduleRebuild()
+  function inheritPlace(snapshot, place) {
+    popupQueue.inheritPlace(snapshot, place)
   }
 
-  // Cards that must keep their slot: under the pointer, acting or keyboard-selected.
-  function pinnedGroup(group, hovered) {
-    if (busyKeys[group.key] || (keyboardMode && keyboardKey === group.key) || approvalHolds(group))
-      return true
-    return group.keys.some(function (key) {
-      return !!hovered[key]
-    })
-  }
-
-  // The card whose command prompt is open keeps its slot and does not expire.
-  // Also while the helper checks a click on it: an expired or rotated card
-  // would otherwise leave the answer with nothing to run or ask for.
-  function approvalHolds(group) {
-    return [approvalRequest, approvalCheck ? approvalCheck.request : null].some(function (request) {
-      return !!request && (group.keys.indexOf(request.key) >= 0 || request.keys.indexOf(group.key) >= 0)
-    })
-  }
-
-  // A history replay and the empty-history message show now or not at all.
-  function canWait(group) {
-    return group.originalId >= 0 && !group.keys.every(function (key) {
-      return !!service.replayKeys[key]
-    })
-  }
-
-  // The window's stack does not fit the screen: show at most `count` cards.
   function limitToFit(count) {
-    if (count < 1 || count >= visibleLimit)
-      return
-    fitLimit = count
-    scheduleRebuild()
+    popupQueue.limitToFit(count)
   }
 
   function resetFit() {
-    if (fitLimit === maxFitLimit)
-      return
-    fitLimit = maxFitLimit
-    scheduleRebuild()
+    popupQueue.resetFit()
   }
 
-  function rebuildGroups() {
-    var rows = [], rowsByKey = {}
-    for (var i = 0; i < popupModel.count; i++) {
-      var row = Object.assign({}, popupModel.get(i))
-      rows.push(row)
-      rowsByKey[NotificationLogic.imageStem(row)] = row
-    }
-    var groups = Preferences.groups(rows, preferences.groupDuplicates, preferences.browserGrouping, BrowserIdentity)
-    var candidates = []
-    for (var g = 0; g < groups.length; g++) {
-      var group = groups[g]
-      var onScreen = group.keys.some(function (key) {
-        return !!service.shownKeys[key]
-      })
-      // Fullscreen suppression archives any card. DND and snoozes archive a
-      // card that has not shown yet, as they do a new arrival.
-      if (suppressForFullscreen(group.urgency) || (!onScreen && canWait(group) && isQuiet(group))) {
-        removeKeys(group.keys, "dismiss")
-        continue
-      }
-      if (group.keys.length > 100) {
-        removeKeys(group.keys.slice(100), "dismiss")
-        group.keys = group.keys.slice(0, 100)
-      }
-      candidates.push(group)
-    }
-    if (fitRetry) {
-      fitRetry = false
-      if (fitLimit < maxFitLimit)
-        fitLimit++
-    }
-    var hovered = {}
-    for (var hoverKey in hoveredKeys)
-      if (hoveredKeys[hoverKey])
-        hovered[hoverKey.slice(hoverKey.indexOf("|") + 1)] = true
-    var held = NotificationLogic.heldArrivals(candidates, {
-      holding: pointerHolds,
-      shown: shownKeys,
-      waiting: waitingKeys,
-      held: heldKeys,
-      released: releasedKeys,
-      canWait: canWait
-    })
-    // Released cards plan as new arrivals, so they show on top.
-    var planWaiting = waitingKeys
-    if (Object.keys(releasedKeys).length) {
-      planWaiting = Object.assign({}, waitingKeys)
-      for (var releasedKey in releasedKeys)
-        delete planWaiting[releasedKey]
-      releasedKeys = ({})
-    }
-    heldKeys = held
-    heldCount = Object.keys(held).length
-    var planNow = Date.now()
-    var plan = NotificationLogic.planStack(candidates, {
-      limit: visibleLimit,
-      shown: shownKeys,
-      waiting: planWaiting,
-      ranks: displayRanks,
-      since: shownSince,
-      seq: sinceSeq,
-      arrivals: arrivals,
-      top: rankTop,
-      bottom: rankBottom,
-      queueLimit: queueLimit,
-      now: planNow,
-      maxWait: preferences.maxWaitSec * 1000,
-      waitingSince: waitingSince,
-      pinned: function (group) {
-        return service.pinnedGroup(group, hovered)
-      },
-      canWait: canWait,
-      held: function (group) {
-        return group.keys.every(function (key) {
-          return !!held[key]
-        })
-      }
-    })
-    rankTop = plan.top
-    rankBottom = plan.bottom
-    sinceSeq = plan.seq
-    waitingSince = plan.waitingSince
-    if (plan.nextAging > 0) {
-      waitAging.interval = Math.max(50, Math.ceil(plan.nextAging - planNow) + 10)
-      waitAging.restart()
-    } else
-      waitAging.stop()
-    // Replays that did not fit leave; past the queue bound the oldest
-    // non-critical waiting card goes to history, and so does one that waited
-    // too long (it expired without showing).
-    plan.dropped.forEach(function (group) {
-      service.removeKeys(group.keys, "dismiss")
-    })
-    if (plan.evicted.length)
-      removeKeys(plan.evicted, "dismiss")
-    if (plan.aged.length)
-      removeKeys(plan.aged, "expire")
-
-    var now = Date.now(), nextShown = {}, nextWaiting = {}, changed = []
-    for (var v = 0; v < plan.visible.length; v++) {
-      var shown = plan.visible[v]
-      shown.favicon = preferences.useBrowserFavicons ? browserIcons.source(shown) : ""
-      var duration = durationFor(shown)
-      for (var k = 0; k < shown.keys.length; k++) {
-        var key = shown.keys[k]
-        nextShown[key] = true
-        displayRanks[key] = plan.ranks[v]
-        shownSince[key] = plan.since[v]
-        if (lifetimes[key] === undefined)
-          lifetimes[key] = duration
-        // It shows after waiting: its full display time starts now.
-        if (waitingKeys[key]) {
-          if (duration > 0)
-            shownDeadlines[key] = now + duration
-          changed.push(key)
-        }
-      }
-    }
-    for (var w = 0; w < plan.waiting.length; w++) {
-      for (var q = 0; q < plan.waiting[w].keys.length; q++) {
-        var waitingKey = plan.waiting[w].keys[q]
-        nextWaiting[waitingKey] = true
-        // Back in the queue (or never shown): the clock starts again when it shows.
-        delete lifetimes[waitingKey]
-        delete displayRanks[waitingKey]
-        delete shownSince[waitingKey]
-        delete shownDeadlines[waitingKey]
-        if (!waitingKeys[waitingKey])
-          changed.push(waitingKey)
-      }
-    }
-    shownKeys = nextShown
-    waitingKeys = nextWaiting
-    // Persist the change (`queued`, or the new deadline) so a restart restores it.
-    for (var c = 0; c < changed.length; c++) {
-      var changedRow = rowsByKey[changed[c]]
-      if (changedRow && changedRow.originalId >= 0 && !replayKeys[changed[c]] && !handledKeys[changed[c]] && !busyKeys[changed[c]])
-        persistPopupFile(changedRow)
-    }
-    if (!plan.visible.length)
-      fitLimit = maxFitLimit
-    var queue = plan.waiting.map(function (group) {
-      return group.key
-    })
-    if (JSON.stringify(queue) !== JSON.stringify(waitingGroups))
-      waitingGroups = queue
-    displayGroups = plan.visible
-    if (preferences.useBrowserFavicons)
-      browserIcons.warm(plan.visible)
-    checkApproval()
+  function holdArrivals(stack, over) {
+    popupQueue.holdArrivals(stack, over)
   }
 
   function remainingFor(group) {
-    if (!group)
-      return 0
-    // A duplicate stack stays visible until its last member expires.
-    return group.keys.reduce(function (remaining, key) {
-      return Math.max(remaining, Number(service.lifetimes[key]) || 0)
-    }, 0)
+    return popupQueue.remainingFor(group)
+  }
+
+  function rebuildGroups() {
+    popupQueue.rebuildGroups()
+  }
+
+  function advanceLifetimes(elapsedMs) {
+    popupQueue.advanceLifetimes(elapsedMs)
+  }
+
+  function releaseHeld() {
+    popupQueue.releaseHeld()
+  }
+
+  function pinnedGroup(group, hovered) {
+    return popupQueue.pinnedGroup(group, hovered)
+  }
+
+  function canWait(group) {
+    return popupQueue.canWait(group)
+  }
+
+  function forgetPlacement(key) {
+    popupQueue.forgetPlacement(key)
   }
 
   function suppressForFullscreen(urgency) {
@@ -3361,27 +2686,56 @@ Item {
       }
       service.detachRawNotification(notification)
     })
-    if (!preferences.suppressFullscreen && preferences.monitor !== "pointer") {
+    if (deliveryReady && !needsMonitorContext()) {
       handleNotification(notification)
       return
     }
     notification.tracked = true
-    // Retain live objects only briefly while the compositor snapshot is in flight.
+    // The same bounded queue waits for startup settings and compositor context.
     if (pendingNotifications.length >= 100) {
-      rejectNotification(notification, "Notification monitor-context backlog is full")
+      rejectNotification(notification, "Notification delivery backlog is full")
       return
     }
-    pendingNotifications = pendingNotifications.concat([
-      {
-        notification: notification
-      }
-    ])
+    var job = {
+      notification: notification
+    }
+    pendingNotifications = pendingNotifications.concat([job])
+    notification.closed.connect(function () {
+      // Preserve the final text for history if the sender withdraws before delivery.
+      if (service.pendingNotifications.indexOf(job) < 0)
+        return
+      if (NotificationLogic.notificationWithinLimits(notification)) {
+        job.snapshot = service.snapshotOf(notification)
+        job.snapshot.actionsJson = "[]"
+        job.historyOnly = true
+      } else
+        service.reportPersistenceError("Notification update exceeds sender limits")
+      job.notification = null
+    })
     refreshContext()
   }
 
+  function needsMonitorContext() {
+    return preferences.suppressFullscreen || preferences.monitor === "pointer"
+  }
+
+  onDeliveryReadyChanged: {
+    if (deliveryReady) {
+      if (pendingPopupRestore) {
+        restorePopups(pendingPopupRestore)
+        pendingPopupRestore = ""
+      }
+      refreshContext()
+    }
+  }
+
   function refreshContext() {
-    if (preferences.suppressFullscreen || preferences.monitor === "pointer")
+    if (!deliveryReady)
+      return
+    if (needsMonitorContext())
       contextRefresh.restart()
+    else if (pendingNotifications.length)
+      deliverPending()
   }
 
   Timer {
@@ -3440,8 +2794,8 @@ Item {
     for (var i = 0; i < pending.length; i++) {
       try {
         if (pending[i].snapshot)
-          service.handleDetachedSnapshot(pending[i].snapshot, false)
-        else
+          service.handleDetachedSnapshot(pending[i].snapshot, pending[i].historyOnly === true)
+        else if (pending[i].notification)
           service.handleNotification(pending[i].notification)
       } catch (e) {
         console.warn("foamy.notifications: sender closed before delivery")
@@ -3456,59 +2810,6 @@ Item {
       if ((service.pendingNotifications.length || service.displayGroups.length) && ["fullscreen", "activewindowv2", "workspacev2", "focusedmon", "monitoradded", "monitorremoved", "activespecial"].indexOf(event.name) >= 0)
         service.refreshContext()
     }
-  }
-
-  // One clock keeps expiry and the line in sync without per-card timers. It
-  // runs per frame only while the timeout line is drawn and motion is allowed;
-  // otherwise a 200 ms tick is enough for expiry.
-  readonly property bool anyTimed: displayGroups.some(function (group) {
-    return service.durationFor(group) > 0
-  })
-  readonly property bool smoothClock: anyTimed && preferences.showTimeoutIndicator && !FoamyMotion.reduceMotion
-  FrameAnimation {
-    running: service.smoothClock
-    onTriggered: service.advanceLifetimes(frameTime * 1000)
-  }
-  Timer {
-    interval: 200
-    repeat: true
-    running: service.anyTimed && !service.smoothClock
-    property double last: 0
-    onRunningChanged: last = Date.now()
-    onTriggered: {
-      var now = Date.now()
-      service.advanceLifetimes(now - last)
-      last = now
-    }
-  }
-
-  function advanceLifetimes(elapsedMs) {
-    if (elapsedMs <= 0 || keyboardMode || expanded)
-      return
-    var expired = [], advanced = false
-    var hoverKeys = Object.keys(hoveredKeys)
-    for (var i = 0; i < displayGroups.length; i++) {
-      var group = displayGroups[i]
-      var hovered = hoverKeys.some(function (k) {
-        return k.endsWith("|" + group.key) && service.hoveredKeys[k]
-      })
-      if (hovered || busyKeys[group.key] || approvalHolds(group))
-        continue
-      if (durationFor(group) <= 0)
-        continue
-      for (var j = 0; j < group.keys.length; j++) {
-        var key = group.keys[j]
-        lifetimes[key] -= elapsedMs
-        advanced = true
-        if (lifetimes[key] <= 0)
-          expired.push(key)
-      }
-    }
-    // In-place map updates need one signal per tick for the card bindings.
-    if (advanced)
-      lifetimesChanged()
-    if (expired.length)
-      removeKeys(expired, "expire")
   }
 
   // ---------------------------------------------------- keyboard, act, probe
@@ -3526,7 +2827,7 @@ Item {
   onDisplayGroupsChanged: {
     if (!displayGroups.length)
       expanded = false
-    if (keyboardMode && !approvalRequest && !groupFor(keyboardKey)) {
+    if (keyboardMode && !groupFor(keyboardKey)) {
       if (displayGroups.length)
         keyboardKey = displayGroups[0].key
       else
@@ -3582,8 +2883,6 @@ Item {
   }
 
   function actOnNewest() {
-    if (approvalRequest)
-      return startKeyboard("")
     var group = newestGroup()
     if (!group)
       return false
@@ -3616,17 +2915,9 @@ Item {
         return targetMonitors[i]
     return ""
   }
-  // With a command prompt open, the keyboard is on the prompt.
-  readonly property string keyboardScreen: keyboardMode ? (approvalRequest ? approvalScreen : screenShowing(groupFor(keyboardKey))) : ""
+  readonly property string keyboardScreen: keyboardMode ? screenShowing(groupFor(keyboardKey)) : ""
 
   function startKeyboard(key) {
-    if (approvalRequest) {
-      // On Cancel: a key can only approve after the user moved to Run once.
-      keyboardMode = true
-      approvalChoice = 2
-      keyboardIdle.restart()
-      return true
-    }
     var shown = displayGroups.filter(function (group) {
       return service.screenShowing(group) !== ""
     })
@@ -3656,14 +2947,11 @@ Item {
     }
   }
 
-  // True when the key was ours. A key the system repeats (`autoRepeat`) never
-  // answers a prompt.
-  function keyboardPressed(key, text, autoRepeat) {
+  // True when the key was ours.
+  function keyboardPressed(key, text) {
     if (!keyboardMode)
       return false
     keyboardIdle.restart()
-    if (approvalRequest)
-      return approvalKeyPressed(key, !!autoRepeat)
     var group = groupFor(keyboardKey)
     if (key === Qt.Key_Escape)
       stopKeyboard()
@@ -3683,35 +2971,6 @@ Item {
         stopKeyboard()
         runDeed(group, Number(text) - 1)
       }
-    } else
-      return false
-    return true
-  }
-
-  signal approvalScrollRequested(int step)
-  // Keys on the prompt: Tab, Left and Right move between its controls (the
-  // ones it shows), Up/Down/j/k scroll the command, Enter or Space press the
-  // selected control, Escape declines.
-  function approvalKeyPressed(key, autoRepeat) {
-    var request = approvalRequest
-    var shown = [2]
-    if (approvalDisplay.fits)
-      shown = approvalAlwaysUnavailable ? [0, 2] : [0, 1, 2]
-    var at = Math.max(0, shown.indexOf(approvalChoice))
-    if (key === Qt.Key_Escape) {
-      stopKeyboard()
-      closeApproval()
-    } else if (key === Qt.Key_Tab || key === Qt.Key_Right)
-      approvalChoice = shown[(at + 1) % shown.length]
-    else if (key === Qt.Key_Backtab || key === Qt.Key_Left)
-      approvalChoice = shown[(at + shown.length - 1) % shown.length]
-    else if (key === Qt.Key_Down || key === Qt.Key_J)
-      approvalScrollRequested(1)
-    else if (key === Qt.Key_Up || key === Qt.Key_K)
-      approvalScrollRequested(-1)
-    else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
-      if (!autoRepeat)
-        answerApproval(request.id, ["once", "always", "decline"][approvalChoice])
     } else
       return false
     return true
@@ -3821,11 +3080,7 @@ Item {
         popups: service.popupStateDir.replace(/\/$/, ""),
         history: service.historyDir.replace(/\/$/, ""),
         handled: service.handledPath,
-        state: service.settingsPath,
-        // Every click and button call runs a notification's command only
-        // after the user approved it here; "approval" means the prompt is
-        // open. README "Notification Center contract".
-        commandApproval: true
+        state: service.settingsPath
       })
     }
     function preferences(): string {
@@ -3841,42 +3096,15 @@ Item {
     function setPreference(key: string, valueJson: string): string {
       return service.savePreference(key, valueJson)
     }
-    // The center's click and buttons. Only a Foamy with the approval prompt
-    // has the *WithApproval names, so a center that calls only them can never
-    // reach an older Foamy that would run a command without asking, even when
-    // its storeInfo answer is out of date. The old names stay, with the same
-    // approval, for an older center.
-    function invokeDefaultWithApproval(key: string): string {
-      return service.invokeCenterDefault(key)
-    }
-    function invokeCenterActionWithApproval(key: string, index: string): string {
-      return service.invokeCenterAction(key, index)
-    }
-    // The older names, for centers without the approval prompt: they take
-    // any answer but "invoked" and "busy" as a failure, then open the
-    // picture or focus the app and remove the row. A click Foamy took
-    // ("checking", "approval": it runs the command or asks) is "invoked".
-    function invokeDefault(key: string): string {
-      return service.olderCenterResult(service.invokeCenterDefault(key))
+    function invokeDefaultV2(key: string, revision: string): string {
+      return service.invokeCenterDefault(key, revision)
     }
     // Labels of the buttons the center may press, by key (JSON); see README.
-    function centerActions(): string {
+    function centerActionsV2(): string {
       return JSON.stringify(service.centerActionList())
     }
-    function invokeCenterAction(key: string, index: string): string {
-      return service.olderCenterResult(service.invokeCenterAction(key, index))
-    }
-    // The always-allowed commands (read only; JSON, see README), as last
-    // read; the file is read again, and the center told when it changed.
-    function approvedCommands(): string {
-      var list = JSON.stringify(service.approvalList())
-      service.loadApprovals()
-      return list
-    }
-    // Removes one always-allowed command, given as {"argv": [...]}. Nothing
-    // over IPC can add one: only the prompt's Always allow does.
-    function removeApprovedCommand(entryJson: string): string {
-      return service.removeApproval(entryJson)
+    function invokeCenterActionV2(key: string, index: string, revision: string): string {
+      return service.invokeCenterAction(key, index, revision)
     }
     function releaseHistory(keysCsv: string): string {
       var keys = keysCsv.split(",")
@@ -3891,15 +3119,6 @@ Item {
       if (!/^[0-9]{1,16}$/.test(timestamp))
         return "invalid"
       return service.releaseHistoryBefore(Number(timestamp)) ? "ok" : "busy"
-    }
-    function invokeAction(key: string, identifier: string): string {
-      var group = service.displayGroups.filter(function (g) {
-        return g.key === key
-      })[0]
-      if (!group)
-        return "none"
-      service.activateGroup(group, identifier)
-      return "ok"
     }
     function state(): string {
       return JSON.stringify({
@@ -3939,15 +3158,6 @@ Item {
         expanded: service.expanded,
         storeReady: service.storeReady,
         cardsBusy: Object.keys(service.busyKeys).length,
-        approval: service.approvalRequest ? {
-          key: service.approvalRequest.key,
-          armed: service.approvalArmed,
-          screen: service.approvalScreen
-        } : null,
-        approvedCommands: service.approvedCommands.length,
-        approvedPresets: service.approvedPresets.length,
-        checking: service.approvalCheck !== null,
-        approvalsState: service.approvalsState,
         siteFocusProcesses: service.siteFocusProcesses
       })
     }
@@ -4023,10 +3233,7 @@ Item {
       readonly property string screenName: screen ? screen.name : ""
       readonly property bool selected: screenName !== "" && service.targetMonitors.indexOf(screenName) >= 0
       // Keep the surface mapped until the final card finishes fading out.
-      // The command approval prompt (runCommand) shows above the stack on the
-      // output that shows its card.
-      readonly property bool showsApproval: !!service.approvalRequest && screenName !== "" && screenName === service.approvalScreen
-      visible: selected && (popupColumn.groups.length > 0 || popupColumn.implicitHeight > 0 || showsApproval)
+      visible: selected && (popupColumn.groups.length > 0 || popupColumn.implicitHeight > 0)
       WlrLayershell.namespace: "omarchy-notifications"
       WlrLayershell.layer: WlrLayer.Overlay
       // The output that actually shows the selected card owns the keyboard.
@@ -4042,9 +3249,6 @@ Item {
       }
       mask: Region {
         item: popupColumn
-        Region {
-          item: approvalPrompt
-        }
       }
       readonly property var placement: NotificationLogic.popupPlacement(service.barPosition, service.barClearanceFor(popupWindow.screenName), Style.gapsOut)
       // Cards that do not fit the screen height wait in the overflow queue, like
@@ -4064,77 +3268,14 @@ Item {
       Item {
         focus: popupWindow.takesKeyboard
         Keys.onPressed: function (event) {
-          event.accepted = service.keyboardPressed(event.key, event.text, event.isAutoRepeat)
+          event.accepted = service.keyboardPressed(event.key, event.text)
         }
-      }
-      // The prompt is made when one opens on this output and stays while
-      // prompts follow each other here; a new command resets what it showed
-      // (CommandApproval.onCommandChanged: scroll position and "seen").
-      Loader {
-        id: approvalPrompt
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0)
-        anchors.rightMargin: popupWindow.placement.margins.right + Style.space(8)
-        width: popupColumn.width
-        active: popupWindow.showsApproval
-        sourceComponent: CommandApproval {
-          id: approvalCard
-          objectName: "commandApproval"
-          command: service.approvalDisplay.text
-          fits: service.approvalDisplay.fits
-          alwaysUnavailable: service.approvalAlwaysUnavailable
-          saveFailed: service.approvalSaveFailed
-          armed: service.approvalArmed
-          working: service.approvalSaving
-          choice: service.keyboardMode ? service.approvalChoice : -1
-          // The keyboard answers without the pointer's dead zone.
-          pointerClear: service.approvalPointerClear || service.keyboardMode
-          // The whole prompt stays on this output: the command box gives way.
-          maximumHeight: popupWindow.height - approvalPrompt.y - Style.space(8)
-          onSeenChanged: service.approvalSeen = seen
-          onHeightChanged: service.approvalPromptHeight = height
-          Component.onCompleted: {
-            service.approvalPromptHeight = height
-            service.approvalSeen = seen
-          }
-          onAnswered: function (choice) {
-            if (service.approvalRequest)
-              service.answerApproval(service.approvalRequest.id, choice, true)
-          }
-          Connections {
-            target: service
-            function onApprovalScrollRequested(step) {
-              approvalCard.scroll(step)
-            }
-          }
-        }
-      }
-      // Observe presses and releases above the cards without taking their clicks.
-      Item {
-        anchors.fill: parent
-        z: 1000
-        PointHandler {
-          acceptedButtons: Qt.AllButtons
-          onActiveChanged: service.notePointer(popupWindow.screenName, point.position.x, point.position.y, active ? "press" : "release")
-          // A drag: where the pointer is while a button is held.
-          onPointChanged: if (active)
-            service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
-        }
-      }
-      // Observe motion on the cards' ancestor so their own hover controls receive it too.
-      HoverHandler {
-        parent: popupWindow.contentItem
-        onPointChanged: if (hovered)
-          service.notePointer(popupWindow.screenName, point.position.x, point.position.y, "move")
-        onHoveredChanged: if (!hovered)
-          service.pointerLeft(popupWindow.screenName)
       }
       NotificationStack {
         id: popupColumn
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName !== "" && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0) + (popupWindow.showsApproval ? service.approvalPromptHeight + Style.space(8) : 0)
+        anchors.topMargin: popupWindow.placement.margins.top + Style.space(8) + (service.sharingOfferPending && popupWindow.screenName !== "" && popupWindow.screenName === service.sharingPromptScreen ? service.sharingPromptHeight + Style.space(8) : 0)
         anchors.rightMargin: popupWindow.placement.margins.right + Style.space(8)
         width: Math.max(1, Math.min(Style.space(service.preferences.width), popupWindow.width - anchors.rightMargin - Style.space(8)))
         spacing: Style.space(8)

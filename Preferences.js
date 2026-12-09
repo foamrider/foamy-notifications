@@ -4,24 +4,31 @@ function defaults() {
     dndSilenceCritical: false, offerSnoozeWhenSharing: true, suppressFullscreen: false, fullscreenCritical: true, width: 390,
     useBrowserFavicons: true, browserGrouping: "browser", browserMappings: [], restoreMaxAgeSec: 300, maxWaitSec: 300, showImages: true, imageSize: 56, compact: true, showTimeoutIndicator: true }
 }
+function applyNumericAndBooleanSettings(entry, settings) {
+  var numbers = { lowTimeoutSec: [1,120], normalTimeoutSec: [1,120], criticalTimeoutSec: [0,120], maxVisible: [1,10], width: [280,600], restoreMaxAgeSec: [0,3600], maxWaitSec: [1,3600], imageSize: [40,72] }
+  for (var key in numbers) {
+    if (entry[key] === undefined) continue
+    var range = numbers[key]
+    if (typeof entry[key] !== "number" || !isFinite(entry[key]) || Math.floor(entry[key]) !== entry[key] || entry[key] < range[0] || entry[key] > range[1]) throw Error("Invalid " + key)
+    settings[key] = entry[key]
+  }
+  for (var name of ["groupDuplicates", "closeButtonRemovesHistory", "dndSilenceCritical", "offerSnoozeWhenSharing", "suppressFullscreen", "fullscreenCritical", "showImages", "compact", "showTimeoutIndicator", "useBrowserFavicons"]) {
+    if (entry[name] === undefined) continue
+    if (typeof entry[name] !== "boolean") throw Error("Invalid " + name)
+    settings[name] = entry[name]
+  }
+}
+function notificationEntry(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw Error("Invalid configuration object")
+  if (config.plugins === undefined) return {}
+  if (!Array.isArray(config.plugins)) throw Error("Invalid plugins list")
+  return config.plugins.find(function(entry) { return entry && entry.id === "foamy.notifications" }) || {}
+}
 function parse(raw) {
   var settings = defaults()
   try {
-    var config = JSON.parse(raw)
-    var entries = Array.isArray(config.plugins) ? config.plugins : []
-    var entry = entries.filter(function(e) { return e && e.id === "foamy.notifications" })[0] || {}
-    var numbers = { lowTimeoutSec: [1,120], normalTimeoutSec: [1,120], criticalTimeoutSec: [0,120], maxVisible: [1,10], width: [280,600], restoreMaxAgeSec: [0,3600], maxWaitSec: [1,3600], imageSize: [40,72] }
-    for (var key in numbers) {
-      if (entry[key] === undefined) continue
-      var range = numbers[key]
-      if (typeof entry[key] !== "number" || !isFinite(entry[key]) || Math.floor(entry[key]) !== entry[key] || entry[key] < range[0] || entry[key] > range[1]) throw Error("Invalid " + key)
-      settings[key] = entry[key]
-    }
-    for (var name of ["groupDuplicates", "closeButtonRemovesHistory", "dndSilenceCritical", "offerSnoozeWhenSharing", "suppressFullscreen", "fullscreenCritical", "showImages", "compact", "showTimeoutIndicator", "useBrowserFavicons"]) {
-      if (entry[name] === undefined) continue
-      if (typeof entry[name] !== "boolean") throw Error("Invalid " + name)
-      settings[name] = entry[name]
-    }
+    var entry = notificationEntry(JSON.parse(raw))
+    applyNumericAndBooleanSettings(entry, settings)
     if (entry.browserGrouping !== undefined) {
       if (["browser", "hostname", "none"].indexOf(entry.browserGrouping) < 0) throw Error("Invalid browserGrouping")
       settings.browserGrouping = entry.browserGrouping

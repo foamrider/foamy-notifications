@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -85,7 +84,25 @@ if CENTER:
     center_service.write_text(
         center_service.read_text().replace(
             "    function seed(count: int): string {",
-            '    function focus(key: string): string { root.focusNotification(root.entries.find(function(row) { return row.key === key })); return "queued" }\n    function liveActions(): string { return JSON.stringify(root.liveActions) }\n    function press(key: string, index: int): string { root.pressAction(root.entries.find(function(row) { return row.key === key }), index); return "queued" }\n    function seed(count: int): string {',
+            """    function capture(key: string): string {
+      const row = root.entries.find(entry => entry.key === key)
+      const live = root.liveActions[key]
+      return JSON.stringify({row: row, live: row && live && live.revision === row.actionRevision ? live : null})
+    }
+    function focus(key: string): string {
+      const view = JSON.parse(capture(key))
+      root.focusNotification(view.row, true, "", null, view.live)
+      return "queued"
+    }
+    function liveActions(): string { return JSON.stringify(root.liveActions) }
+    function press(key: string, index: int): string { return pressSnapshot(capture(key), index) }
+    function pressSnapshot(snapshot: string, index: int): string {
+      const view = JSON.parse(snapshot)
+      root.pressAction(view.row, index, null, view.live)
+      return "queued"
+    }
+    function idle(): bool { return root.rowAction === null }
+    function seed(count: int): string {""",
         )
     )
     candidate = os.environ.get("FOAMY_CENTER_SERVICE", "")
@@ -163,14 +180,6 @@ ShellRoot {
    return JSON.stringify({present:true,updates:card.progressUpdates,remaining:card.remainingMs,progress:card.timeoutProgress,duration:card.timeoutMs,enabled:card.showTimeoutIndicator})
   }
   function actionError(key: string): string { return notifications.actionErrors[key] || "" }
-  // Answers the open command approval prompt as its controls do. The prompt
-  // view is not in this offscreen shell (windows-runtime.py clicks the real
-  // one), so this also stands in for it reporting the command as seen.
-  function answerApproval(choice: string): string {
-   if(!notifications.approvalRequest) return "none"
-   notifications.approvalSeen=true
-   return String(notifications.answerApproval(notifications.approvalRequest.id, choice))
-  }
   function pause(mode: string): void {
    var key=notifications.displayGroups[0].key
    notifications.hoveredKeys["TEST-1|"+key]=mode === "hover"
@@ -246,10 +255,9 @@ def send(summary, extra=(), body="Sample body"):
     return sent.stdout.strip()
 
 
-def omarchy_send(app_name, summary, body, image, argv, replaces=0):
+def omarchy_send(app_name, summary, body, image, argv):
     """What `omarchy notification send -u critical --image … --exec …` sends, over the test's
-    private bus, without running a host script (the same hints: image-path, omarchy-exec-argv).
-    Returns the notification id."""
+    private bus, without running a host script (the same hints: image-path, omarchy-exec-argv)."""
 
     def quote(text):
         return "'" + str(text).replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -261,7 +269,7 @@ def omarchy_send(app_name, summary, body, image, argv, replaces=0):
         + quote(json.dumps(argv))
         + ">}"
     )
-    sent = subprocess.run(
+    subprocess.run(
         [
             "gdbus",
             "call",
@@ -273,7 +281,7 @@ def omarchy_send(app_name, summary, body, image, argv, replaces=0):
             "--method",
             "org.freedesktop.Notifications.Notify",
             app_name,
-            str(replaces),
+            "0",
             "",
             summary,
             body,
@@ -284,43 +292,8 @@ def omarchy_send(app_name, summary, body, image, argv, replaces=0):
         env=env,
         check=True,
         timeout=10,
-        capture_output=True,
-        text=True,
-    ).stdout
-    return int(sent.strip().strip("(),").split()[-1])
-
-
-def close_notification(notification_id):
-    subprocess.run(
-        [
-            "gdbus",
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.CloseNotification",
-            str(notification_id),
-        ],
-        env=env,
-        check=True,
-        timeout=10,
         stdout=subprocess.DEVNULL,
     )
-
-
-def answer_approval(choice):
-    """Answer the open command approval prompt once its controls work."""
-    wait_for(lambda: state()["approval"] and state()["approval"]["armed"], "command approval prompt armed")
-    assert ipc("countdown-test", "answerApproval", choice) == "true", choice
-
-
-def approved_commands(built_in=False):
-    """The user's always-allowed argvs, or with `built_in` the built-in ones still allowed."""
-    entries = json.loads(ipc("foamy.notifications", "approvedCommands"))["commands"]
-    return [entry["argv"] for entry in entries if entry["builtIn"] == built_in]
 
 
 def omarchy_calls():
@@ -976,7 +949,7 @@ try:
     focus_app.chmod(0o755)
     print("PASS: a hung or missing focus-app falls back to the sender callback; no busy card, no leaked Process")
 
-    # The center's click (invokeDefault, the contract the center calls) on a live
+    # The center's click (invokeDefaultV2, the contract the center calls) on a live
     # browser notification that names its site. With the site's app window
     # (Outlook's and Teams' case) Omarchy's focus-app raises it and the sender's
     # callback is not run, exactly as a popup click.
@@ -1004,7 +977,8 @@ try:
         key = state()["groups"][0]["key"]
         before = len(dispatches())
         calls = omarchy_calls()
-        assert ipc("foamy.notifications", "invokeDefault", key) == "invoked", title
+        offer = json.loads(ipc("foamy.notifications", "centerActionsV2"))[key]
+        assert ipc("foamy.notifications", "invokeDefaultV2", key, offer["revision"]) == "invoked", title
         wait_for(
             lambda: state()["cardsBusy"] == 0 and state()["siteFocusProcesses"] == 0 and not state()["busy"],
             "center click settles " + title,
@@ -1130,7 +1104,7 @@ try:
                     timeout=10,
                 )
                 wait_for(lambda: state()["retainedActions"] == 0, "sender closure releases callback")
-                assert ipc("foamy.notifications", "invokeDefault", key) == "unavailable"
+                assert ipc("foamy.notifications", "invokeDefaultV2", key, "") == "unavailable"
                 ipc("foamy.notification-center.test", "clear")
             else:
                 ipc("foamy.notification-center.test", "focus", key)
@@ -1233,7 +1207,7 @@ try:
                 wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "raw popup archived")
                 center_rows = list((home / ".local/state/foamy-notifications/history").glob("*.json"))
             key = next(p.stem for p in center_rows if json.loads(p.read_text()).get("summary") == "Raw focus " + target)
-            assert ipc("foamy.notifications", "invokeDefault", key) == "unavailable"
+            assert ipc("foamy.notifications", "invokeDefaultV2", key, "") == "unavailable"
             ipc("foamy.notification-center.test", "focus", key)
         if CENTER:
             wait_for(
@@ -1305,298 +1279,17 @@ try:
     action_script.write_text(
         "from pathlib import Path\nimport sys\nPath(" + repr(str(marker)) + ").write_text(sys.argv[1])\n"
     )
-    image_argv = [sys.executable, str(action_script), str(image)]
-    approvals_file = home / ".local/state/foamy-notifications/approved-commands.json"
-
-    def screenshot(summary="Screenshot saved to clipboard and file", argv=image_argv, replaces=0):
-        sent = omarchy_send("Foamy Test", summary, "Click this test image", image, argv, replaces)
-        wait_for(lambda: state()["popups"] == 1 and not state()["busy"], "screenshot notification delivery " + summary)
-        return sent, state()["groups"][0]["key"]
-
-    # A sender's command runs only after the user approved that exact argv:
-    # the click opens the prompt, runs nothing and keeps the card.
-    assert state()["approvedCommands"] == 0 and state()["approvalsState"] == "ready", state()
-    sent, key = screenshot()
+    omarchy_send(
+        "Foamy Test",
+        "Screenshot saved to clipboard and file",
+        "Click this test image",
+        image,
+        [sys.executable, str(action_script), str(image)],
+    )
+    wait_for(lambda: state()["popups"] == 1 and not state()["busy"], "screenshot notification delivery")
     ipc("notifications", "invokeLast")
-    wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, "click opens the approval prompt")
-    time.sleep(0.3)
-    assert not marker.exists() and state()["popups"] == 1 and not state()["busy"], "an unapproved command ran"
-    # The center's click and a repeated click ask the helper again ("checking";
-    # "invoked" on the older name, so an older center does nothing more),
-    # then ask the user again; they do not run it.
-    for name, answer in (("invokeDefault", "invoked"), ("invokeDefaultWithApproval", "checking")):
-        assert ipc("foamy.notifications", name, key) == answer, name
-        wait_for(lambda: not state()["checking"], name + ": the helper answered")
-        assert state()["approval"] and state()["approval"]["key"] == key, (name, state()["approval"])
-    assert not marker.exists()
-    answer_approval("once")
-    wait_for(lambda: marker.exists() and state()["popups"] == 0 and not state()["busy"], "Run once runs the command")
+    wait_for(lambda: marker.exists() and state()["popups"] == 0 and not state()["busy"], "screenshot default action")
     assert marker.read_text() == str(image), "screenshot action changed the image path"
-    assert state()["approval"] is None and approved_commands() == [] and not approvals_file.exists()
-    # Run once is not remembered; Always allow stores the exact argv, privately.
-    marker.unlink()
-    sent, key = screenshot()
-    ipc("notifications", "invokeLast")
-    answer_approval("always")
-    wait_for(lambda: marker.exists() and state()["popups"] == 0, "Always allow runs the command")
-    assert approved_commands() == [image_argv]
-    assert approvals_file.stat().st_mode & 0o777 == 0o600, oct(approvals_file.stat().st_mode)
-    assert json.loads(approvals_file.read_text()) == {"version": 1, "commands": [image_argv]}
-    marker.unlink()
-    sent, key = screenshot()
-    ipc("notifications", "invokeLast")
-    wait_for(lambda: marker.exists() and state()["popups"] == 0 and not state()["busy"], "an approved command runs")
-    assert state()["approval"] is None
-    # The grant counts only when the helper finds it in the file at the
-    # click: no cached list decides. Each change below is followed by a
-    # click at once, with no read in between.
-    marker.unlink()
-    saved = approvals_file.read_text()
-    state_dir = approvals_file.parent
-
-    def replace_approvals(text):
-        swap = approvals_file.with_name("approved-commands.swap")
-        swap.write_text(text)
-        swap.chmod(0o600)
-        os.replace(swap, approvals_file)
-
-    def click_asks(summary, argv=image_argv):
-        marker.unlink(missing_ok=True)
-        sent, key = screenshot(summary, argv)
-        ipc("notifications", "invokeLast")
-        wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, summary + ": the command asks")
-        answer_approval("decline")
-        wait_for(lambda: state()["approval"] is None, summary + ": declined")
-        time.sleep(0.3)
-        assert not marker.exists(), summary + ": a grant the file does not hold ran the command"
-        ipc("notifications", "dismissAll")
-        wait_for(lambda: state()["popups"] == 0 and not state()["busy"], summary + ": cleared")
-
-    def click_runs(summary, argv=image_argv):
-        marker.unlink(missing_ok=True)
-        screenshot(summary, argv)
-        ipc("notifications", "invokeLast")
-        wait_for(lambda: marker.exists() and state()["popups"] == 0 and not state()["busy"], summary + ": runs")
-        assert state()["approval"] is None, summary
-
-    # Removed from the file by hand; broken; a symlink to a valid file.
-    replace_approvals('{"version": 1, "commands": []}')
-    click_asks("Grant removed by hand")
-    replace_approvals("{broken")
-    click_asks("Broken file")
-    elsewhere = base / "elsewhere.json"
-    elsewhere.write_text(saved)
-    elsewhere.chmod(0o600)
-    approvals_file.unlink()
-    approvals_file.symlink_to(elsewhere)
-    click_asks("Symlinked file")
-    # The symlink removed again, the file repaired: the next click runs.
-    approvals_file.unlink()
-    replace_approvals(saved)
-    click_runs("Repaired file")
-    # The state directory moved away and made again, empty: no grant.
-    marker.unlink()
-    screenshot("State directory moved", image_argv)
-    moved = state_dir.with_name("foamy-notifications.moved")
-    state_dir.rename(moved)
-    state_dir.mkdir(mode=0o700)
-    ipc("notifications", "invokeLast")
-    wait_for(lambda: state()["approval"] is not None, "a moved state directory: the command asks")
-    answer_approval("decline")
-    wait_for(lambda: state()["approval"] is None, "moved directory: declined")
-    time.sleep(0.3)
-    assert not marker.exists(), "a grant in a moved state directory ran the command"
-    shutil.rmtree(state_dir)
-    moved.rename(state_dir)
-    ipc("notifications", "dismissAll")
-    wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "moved directory: cleared")
-    click_runs("State directory back")
-    # A lone UTF-16 surrogate has no UTF-8 form: the helper's pipe would drop
-    # it and the launcher send U+FFFD, so the argv shown, stored and run would
-    # differ. Such a command is no command: the click neither asks nor runs.
-    for summary, argv in (
-        ("An approved command and a lone surrogate", image_argv[:-1] + [image_argv[-1] + "\ud800"]),
-        ("A lone surrogate inside an argument", image_argv[:-1] + ["x\ud800y"]),
-    ):
-        marker.unlink(missing_ok=True)
-        screenshot(summary, argv)
-        ipc("notifications", "invokeLast")
-        time.sleep(2.5)
-        assert state()["approval"] is None and not state()["checking"], (summary, state()["approval"])
-        assert not marker.exists(), summary + ": ran"
-        assert approved_commands() == [image_argv], (summary, approved_commands())
-        ipc("notifications", "dismissAll")
-        wait_for(lambda: state()["popups"] == 0 and not state()["busy"], summary + ": cleared")
-    # One more argument is another command: the prompt again, and Cancel runs nothing.
-    marker.unlink(missing_ok=True)
-    other_argv = image_argv + ["extra"]
-    sent, key = screenshot("Screenshot with another command", other_argv)
-    ipc("notifications", "invokeLast")
-    answer_approval("decline")
-    wait_for(lambda: state()["approval"] is None, "Cancel closes the prompt")
-    time.sleep(0.3)
-    assert not marker.exists() and state()["popups"] == 1 and approved_commands() == [image_argv]
-    # The prompt closes when the sender replaces or withdraws its notification.
-    ipc("notifications", "invokeLast")
-    wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, "prompt opens again")
-    omarchy_send("Foamy Test", "Screenshot replaced", "Click this test image", image, other_argv, sent)
-    wait_for(lambda: state()["approval"] is None, "a replaced notification closes its prompt")
-    wait_for(lambda: state()["popups"] == 1 and not state()["busy"], "replacement shown")
-    key = state()["groups"][0]["key"]
-    ipc("notifications", "invokeLast")
-    wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, "prompt for the replacement")
-    close_notification(sent)
-    # The card may stay (without its sender's buttons); its prompt closes.
-    wait_for(lambda: state()["approval"] is None, "a withdrawn notification closes its prompt")
-    time.sleep(0.3)
-    assert not marker.exists()
-    ipc("notifications", "dismissAll")
-    wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "withdrawn screenshot cleanup")
-    # The user can remove an always-allowed command; only the prompt adds one.
-    removed = ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": image_argv}))
-    assert removed == "pending", (removed, approved_commands(), state()["approvalsState"])
-    wait_for(lambda: json.loads(approvals_file.read_text())["commands"] == [], "removal is saved")
-    wait_for(lambda: approved_commands() == [] and state()["approvedCommands"] == 0, "confirmed removal")
-    assert ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": image_argv})) == "missing"
-
-    # The built-in commands (README "Always-allowed commands"): allowed with
-    # no file, by exact argv only, removable for good, back with Always allow,
-    # never while the file is rejected; no IPC call or setting adds one. The
-    # first-run notices' terminal commands are not built in.
-    preset_marker = base / "preset.txt"
-    for name in ("omarchy-menu-keybindings", "omarchy-launch-floating-terminal-with-presentation"):
-        (bin_dir / name).write_text('#!/bin/sh\necho "$0 $*" >> ' + str(preset_marker) + "\n")
-        (bin_dir / name).chmod(0o755)
-    keys = ["omarchy-menu-keybindings"]
-    update = ["omarchy-launch-floating-terminal-with-presentation", "omarchy-update"]
-    presets = [
-        keys,
-        ["omarchy-shell", "shell", "toggle", "omarchy.network"],
-        ["omarchy", "menu", "summon", "setup.default.agent"],
-    ]
-
-    def listed():
-        """The list Settings shows: what was last read; this call reads the file again."""
-        return json.loads(ipc("foamy.notifications", "approvedCommands"))
-
-    approvals_file.unlink()
-    wait_for(
-        lambda: listed()["state"] == "ready" and approved_commands(True) == presets,
-        "a new install allows every built-in command",
-    )
-    assert approved_commands() == []
-
-    def click(argv, summary):
-        sent, key = screenshot(summary, argv)
-        ipc("notifications", "invokeLast")
-        return key
-
-    def runs_without_asking(argv, summary):
-        preset_marker.unlink(missing_ok=True)
-        click(argv, summary)
-        wait_for(lambda: preset_marker.exists() and state()["popups"] == 0 and not state()["busy"], summary + " runs")
-        assert state()["approval"] is None, summary
-
-    def asks(argv, summary):
-        preset_marker.unlink(missing_ok=True)
-        key = click(argv, summary)
-        wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, summary + " asks")
-        answer_approval("decline")
-        wait_for(lambda: state()["approval"] is None, summary + " declined")
-        time.sleep(0.3)
-        assert not preset_marker.exists(), summary + " ran"
-        ipc("notifications", "dismissAll")
-        wait_for(lambda: state()["popups"] == 0 and not state()["busy"], summary + " cleared")
-
-    runs_without_asking(keys, "Keybindings")
-    assert preset_marker.read_text().split() == [str(bin_dir / keys[0])]
-    for argv, why in (
-        (update, "the update terminal of the first-run notice"),
-        (update[:1] + ["omarchy-setup-security-fingerprint"], "the fingerprint terminal"),
-        (keys + ["--all"], "one more element"),
-        (["omarchy-shell", "shell", "toggle"], "a built-in without its last element"),
-        (["omarchy-shell", "shell", "toggle", "omarchy.wifi"], "one element differs"),
-    ):
-        asks(argv, "Not built in: " + why)
-    # Removed in Settings: asks from now on, also once the file is read again
-    # (as at a restart); the removal is in the file.
-    assert ipc("foamy.notifications", "removeApprovedCommand", json.dumps({"argv": keys})) == "pending"
-    # The IPC call answers before the helper wrote the file.
-    wait_for(
-        lambda: approvals_file.exists() and json.loads(approvals_file.read_text()).get("removedPresets") == [keys],
-        "the removal is saved",
-    )
-    wait_for(lambda: keys not in approved_commands(True) and len(approved_commands(True)) == 2, "listed as removed")
-    asks(keys, "A removed built-in")
-    replace_approvals(approvals_file.read_text())
-    asks(keys, "A removed built-in, written again")
-    # Neither a setting nor an IPC call brings it back or adds one.
-    cfg = json.loads((config / "shell.json").read_text())
-    plugin = cfg["plugins"][0]
-    plugin.update(
-        {"approvedCommands": [keys, image_argv], "removedPresets": [], "presets": [image_argv], "maxVisible": 4}
-    )
-    (config / "shell.json").write_text(json.dumps(cfg))
-    wait_for(lambda: state()["settings"]["maxVisible"] == 4, "settings read")
-    asks(keys, "A removed built-in after a settings write")
-    asks(image_argv, "A command a setting names")
-    for name in ("approvedCommands", "removedPresets", "presets"):
-        del plugin[name]
-    plugin["maxVisible"] = 3
-    (config / "shell.json").write_text(json.dumps(cfg))
-    wait_for(lambda: state()["settings"]["maxVisible"] == 3, "settings restored")
-    shown = subprocess.run(
-        ["qs", "ipc", "-n", "-p", str(app), "show"], env=env, capture_output=True, text=True, timeout=10
-    ).stdout
-    calls = shown.split("target foamy.notifications")[1].split("target ")[0]
-    approval_calls = sorted(set(re.findall(r"function (\w*[Aa]pprov\w*)\(", calls)))
-    assert approval_calls == [
-        "approvedCommands",
-        "invokeCenterActionWithApproval",
-        "invokeDefaultWithApproval",
-        "removeApprovedCommand",
-    ], approval_calls
-    # Always allow in the prompt brings it back.
-    preset_marker.unlink(missing_ok=True)
-    click(keys, "Keybindings again")
-    answer_approval("always")
-    wait_for(lambda: preset_marker.exists() and state()["popups"] == 0, "Always allow runs a removed built-in")
-    wait_for(lambda: "removedPresets" not in json.loads(approvals_file.read_text()), "the built-in is back")
-    wait_for(lambda: approved_commands() == [] and approved_commands(True) == presets, "listed again")
-    runs_without_asking(keys, "Keybindings, back")
-    # A rejected file: every command asks, the built-ins too.
-    replace_approvals("{broken")
-    asks(keys, "A built-in while the file is rejected")
-    # A misspelt key is no silent no-op: the file is rejected.
-    replace_approvals(json.dumps({"version": 1, "commands": [], "removedPreset": [keys]}))
-    asks(keys, "A built-in with a misspelt key in the file")
-    wait_for(lambda: listed()["state"] == "unreadable", "a misspelt key is reported")
-
-    # The user's own edit of the file (README "Editing the list by hand"):
-    # written by hand, the next click uses it; a plausible mistake is
-    # rejected with the documented message, and every command asks.
-    approvals_file.unlink()
-    approvals_file.write_text('{"version": 1, "commands": [' + json.dumps(image_argv) + "]}\n")
-    click_runs("Hand-approved")
-    wait_for(lambda: listed()["state"] == "ready" and approved_commands() == [image_argv], "a hand edit is listed")
-    for wrong, why in (
-        ('{"version": 1, "commands": [' + json.dumps(image_argv) + ",]}", "a trailing comma"),
-        ('{"version": 1, "commands": [' + json.dumps(" ".join(image_argv)) + "]}", "a command as one string"),
-        ('{"version": 1, "commands": [' + json.dumps(image_argv) + "]}", "a file others may write"),
-    ):
-        approvals_file.write_text(wrong)
-        approvals_file.chmod(0o666 if why == "a file others may write" else 0o600)
-        click_asks("Hand-approved, " + why)
-        wait_for(lambda: listed()["state"] == "unreadable", why + " is reported")
-        assert listed()["error"] == "Cannot read the always-allowed commands; none are allowed", listed()
-        assert listed()["commands"] == [], listed()
-        approvals_file.chmod(0o600)
-    approvals_file.unlink()
-    wait_for(lambda: listed()["state"] == "ready" and approved_commands() == [], "no file again")
-    print("PASS: a sender's command runs only after Run once or Always allow; Cancel, replace and close run nothing")
-    print(
-        "PASS: built-in commands run by exact argv, stay removed across reads, return with Always allow and ask while the file is rejected; a hand-edited file approves and a mistaken one is rejected"
-    )
     if CENTER:
         wait_for(
             lambda: (
@@ -1618,12 +1311,17 @@ try:
         # stub (first on PATH) shadows an installed one on every launch path.
         editor_marker = base / "screenshot-editor.txt"
         editor = bin_dir / "omasnap"
-        editor.write_text('#!/bin/sh\nprintf "%s" "$1" > ' + str(editor_marker) + "\nsleep 1\n")
+        editor.write_text('#!/bin/bash\nprintf "%s" "${!#}" > ' + str(editor_marker) + "\nsleep 1\n")
         editor.chmod(0o755)
+        viewer_marker = base / "screenshot-viewer.txt"
+        viewer = bin_dir / "xdg-open"
+        viewer.write_text('#!/bin/sh\nprintf "%s" "$1" > ' + str(viewer_marker) + "\nsleep 1\n")
+        viewer.chmod(0o755)
         spaced_image = base / "screenshot with spaces.png"
         shutil.copy(image, spaced_image)
         for mode in ["visible", "history", "reload", "missing", "launch-failure"]:
             editor_marker.unlink(missing_ok=True)
+            viewer_marker.unlink(missing_ok=True)
             omarchy_send(
                 "omarchy-action",
                 "Screenshot editor " + mode,
@@ -1640,10 +1338,10 @@ try:
             if mode != "visible":
                 ipc("notifications", "dismissAll")
                 wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "screenshot outlives popup " + mode)
-            # Within 24 h the live command still runs from the center, like the
-            # popup ('history'); a reload releases it, and the center's fixed
-            # opener (with its failure feedback) takes over.
+            # Screenshot rows always use the center's fixed opener. A reload
+            # also proves that no sender command survives as a live action.
             if mode in ["reload", "missing", "launch-failure"]:
+                old_offer = json.loads(ipc("foamy.notifications", "centerActionsV2"))[key]
                 process.stop()
                 process = hostenv.ProcessGroup(
                     ["quickshell", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log
@@ -1652,45 +1350,56 @@ try:
                     lambda: json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 1,
                     "screenshot survives shell reload",
                 )
-                assert ipc("foamy.notifications", "invokeDefault", key) == "unavailable"
-                assert ipc("foamy.notifications", "centerActions") == "{}", "a reload must release live commands"
+                assert ipc("foamy.notifications", "invokeDefaultV2", key, old_offer["revision"]) == "stale"
+                assert ipc("foamy.notifications", "invokeDefaultV2", key, "") == "unavailable"
+                assert ipc("foamy.notifications", "centerActionsV2") == "{}", "a reload must release live commands"
             if mode == "missing":
                 spaced_image.unlink()
             if mode == "launch-failure":
                 editor.write_text("#!/bin/sh\nexit 3\n")
             ipc("foamy.notification-center.test", "focus", key)
-            if mode in ["visible", "history"]:
-                # The live command asks first. Foamy answers "checking" (its
-                # helper decides), so the center makes way for the prompt like
-                # after a run: no message, and the entry stays.
-                wait_for(
-                    lambda key=key: state()["approval"] and state()["approval"]["key"] == key,
-                    "center click asks " + mode,
-                )
-                center = json.loads(ipc("foamy.notification-center.test", "state"))
-                assert center["entries"] == 1 and not center["focusError"], center
-                assert not editor_marker.exists(), "an unapproved command ran from the center"
-                answer_approval("once")
             if mode in ["missing", "launch-failure"]:
                 wait_for(
                     lambda: bool(json.loads(ipc("foamy.notification-center.test", "state"))["focusError"]),
                     "screenshot launch failure reports feedback",
                 )
-                assert json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 1, (
-                    "failed screenshot launch lost history"
-                )
+                failed = json.loads(ipc("foamy.notification-center.test", "state"))
+                assert failed["entries"] == 1, "failed screenshot launch lost history"
+                assert not editor_marker.exists(), "the fixed opener passed an unavailable image to the editor"
+                if mode == "missing":
+                    assert "Showing the saved preview" in failed["focusError"], failed["focusError"]
+                    wait_for(viewer_marker.exists, "the saved screenshot preview opens")
+                    viewed = Path(viewer_marker.read_text())
+                    assert viewed.parent == home / ".local/state/omarchy-notification-center/viewed-images", (
+                        "the viewer received a path outside Center's private cache"
+                    )
+                else:
+                    assert not viewer_marker.exists(), "an editor failure unexpectedly opened the viewer"
                 shutil.copy(image, spaced_image)
-                editor.write_text('#!/bin/sh\nprintf "%s" "$1" > ' + str(editor_marker) + "\nsleep 1\n")
+                editor.write_text('#!/bin/bash\nprintf "%s" "${!#}" > ' + str(editor_marker) + "\nsleep 1\n")
                 ipc("foamy.notification-center.test", "focus", key)
             wait_for(
                 lambda: (
                     editor_marker.exists()
-                    and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0
+                    and ipc("foamy.notification-center.test", "idle") == "true"
+                    and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 1
                 ),
                 "center launches screenshot editor " + mode,
             )
-            assert editor_marker.read_text() == str(spaced_image), "center changed screenshot filename"
-            wait_for(lambda: state()["popups"] == 0 and not state()["busy"], "screenshot cleanup " + mode)
+            opened = Path(editor_marker.read_text())
+            sessions = home / ".local/state/omarchy-notification-center/opened-images"
+            assert opened.parent.parent == sessions and opened.name == "input.png", (
+                "center did not give the editor a private screenshot session"
+            )
+            ipc("foamy.notification-center.store", "remove", key)
+            wait_for(
+                lambda: (
+                    state()["popups"] == 0
+                    and not state()["busy"]
+                    and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0
+                ),
+                "screenshot cleanup " + mode,
+            )
     if CENTER:
         # Omarchy click commands and --action buttons stay pressable from the
         # center after the popup (in Foamy's memory only); a press runs once.
@@ -1699,7 +1408,7 @@ try:
         button.write_text('#!/bin/sh\nprintf "%s" "$1" > ' + str(button_marker) + "\n")
         button.chmod(0o755)
 
-        def send_buttons(summary):
+        def send_buttons(summary, replacement=None):
             hints = (
                 "{'urgency': <byte 1>, 'omarchy-exec-argv': <'"
                 + json.dumps(["button-stub", "click"])
@@ -1707,7 +1416,7 @@ try:
                 + json.dumps(
                     [
                         {"label": "View in Zendesk", "argv": ["button-stub", "view"]},
-                        {"label": "Mark as read", "argv": ["button-stub", "read"]},
+                        {"label": "Mark as read", "argv": ["button-stub", "updated" if replacement else "read"]},
                     ]
                 )
                 + "'>}"
@@ -1724,7 +1433,7 @@ try:
                     "--method",
                     "org.freedesktop.Notifications.Notify",
                     "Zendesk",
-                    "0",
+                    replacement.split("-")[1] if replacement else "0",
                     "",
                     summary,
                     "Anna: a reply",
@@ -1737,6 +1446,8 @@ try:
                 timeout=10,
                 stdout=subprocess.DEVNULL,
             )
+            if replacement:
+                return replacement
             wait_for(lambda: state()["popups"] == 1 and not state()["busy"], "button notification " + summary)
             key = state()["groups"][0]["key"]
             wait_for(
@@ -1756,39 +1467,43 @@ try:
             "clear before button scenarios",
         )
         key = send_buttons("Buttons")
-        assert json.loads(ipc("foamy.notifications", "centerActions")) == {key: ["View in Zendesk", "Mark as read"]}
-        ipc("foamy.notification-center.store", "peerChanged", "actions")
+        labels = ["View in Zendesk", "Mark as read"]
+
+        def capture():
+            return json.loads(ipc("foamy.notification-center.test", "capture", key))
+
+        wait_for(lambda: bool(capture()["live"]), "archive and buttons agree on the initial action revision")
+        first = capture()
+        assert first["live"]["labels"] == labels
+        assert json.loads(ipc("foamy.notifications", "centerActionsV2")) == {key: first["live"]}
+        send_buttons("Updated buttons", replacement=key)
         wait_for(
             lambda: (
-                json.loads(ipc("foamy.notification-center.test", "liveActions"))
-                == {key: ["View in Zendesk", "Mark as read"]}
+                (current := capture())["live"]
+                and current["live"]["revision"] != first["live"]["revision"]
+                and current["row"]["summary"] == "Updated buttons"
             ),
-            "center reads the live buttons",
+            "retained replacement reaches both archive and live buttons",
         )
+        assert capture()["live"]["labels"] == labels
+        ipc("foamy.notification-center.test", "pressSnapshot", json.dumps(first), "1")
+        wait_for(lambda: ipc("foamy.notification-center.test", "idle") == "true", "stale press settles")
+        assert not button_marker.exists() and capture()["row"]["key"] == key, "stale press changed the retained row"
         ipc("foamy.notification-center.test", "press", key, "1")
-        # A button's command asks first, like a click; the center keeps the entry.
-        wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, "center button asks")
-        for name, answer in (("invokeCenterAction", "invoked"), ("invokeCenterActionWithApproval", "checking")):
-            assert ipc("foamy.notifications", name, key, "1") == answer, name
-            wait_for(lambda: not state()["checking"], name + ": the helper answered")
-            assert state()["approval"] and state()["approval"]["key"] == key, (name, state()["approval"])
-        assert not button_marker.exists() and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 1
-        answer_approval("once")
         wait_for(
             lambda: (
                 button_marker.exists() and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0
             ),
             "center button runs once and clears the entry",
         )
-        assert button_marker.read_text() == "read"
+        assert button_marker.read_text() == "updated"
         wait_for(
-            lambda: ipc("foamy.notifications", "centerActions") == "{}" and state()["retainedActions"] == 0,
+            lambda: ipc("foamy.notifications", "centerActionsV2") == "{}" and state()["retainedActions"] == 0,
             "pressed buttons are released",
         )
         button_marker.unlink()
         key = send_buttons("Click")
         ipc("foamy.notification-center.test", "focus", key)
-        answer_approval("once")
         wait_for(
             lambda: (
                 button_marker.exists() and json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0
@@ -1796,80 +1511,6 @@ try:
             "center click runs the live click command",
         )
         assert button_marker.read_text() == "click"
-        # Do Not Disturb hides cards, not the prompt the user's own click opened.
-        button_marker.unlink()
-        key = send_buttons("Quiet")
-        ipc("notifications", "setDnd", "on")
-        wait_for(lambda: state()["doNotDisturb"], "DND on")
-        ipc("foamy.notification-center.test", "focus", key)
-        wait_for(
-            lambda: state()["approval"] and state()["approval"]["screen"] == "TEST-1", "the prompt shows during DND"
-        )
-        answer_approval("once")
-        wait_for(lambda: button_marker.exists(), "a command approved during DND runs")
-        # Still silenced: a notification that only the center holds asks from
-        # there, and its prompt closes when the sender reuses its id, with
-        # nothing run. Quickshell writes a replaces_id update onto the object
-        # it holds (refreshPopup), so this is the path a reuse takes.
-        button_marker.unlink()
-
-        def silenced_send(summary, replaces):
-            hints = (
-                "{'urgency': <byte 1>, 'omarchy-exec-argv': <'"
-                + json.dumps(["button-stub", "reused"])
-                + "'>, 'omarchy-actions': <'"
-                + json.dumps([{"label": "Open", "argv": ["button-stub", "reused"]}])
-                + "'>}"
-            )
-            sent = subprocess.run(
-                [
-                    "gdbus",
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.Notifications",
-                    "--object-path",
-                    "/org/freedesktop/Notifications",
-                    "--method",
-                    "org.freedesktop.Notifications.Notify",
-                    "Zendesk",
-                    str(replaces),
-                    "",
-                    summary,
-                    "Anna: a reply",
-                    "[]",
-                    hints,
-                    "0",
-                ],
-                env=env,
-                check=True,
-                timeout=10,
-                capture_output=True,
-                text=True,
-            ).stdout
-            return int(sent.strip().strip("(),").split()[-1])
-
-        before = set(json.loads(ipc("foamy.notifications", "centerActions")))
-        silenced = silenced_send("Silenced", 0)
-        wait_for(
-            lambda: len(set(json.loads(ipc("foamy.notifications", "centerActions"))) - before) == 1,
-            "the silenced notification's buttons are retained",
-        )
-        key = (set(json.loads(ipc("foamy.notifications", "centerActions"))) - before).pop()
-        assert state()["popups"] == 0, state()
-        ipc("foamy.notification-center.test", "focus", key)
-        wait_for(lambda: state()["approval"] and state()["approval"]["key"] == key, "the retained entry asks")
-        silenced_send("Silenced again", silenced)
-        wait_for(lambda: state()["approval"] is None, "a reused id closes the retained entry's prompt")
-        time.sleep(0.3)
-        assert not button_marker.exists() and state()["popups"] == 0, state()
-        ipc("foamy.notification-center.test", "clear")
-        wait_for(
-            lambda: json.loads(ipc("foamy.notification-center.test", "state"))["entries"] == 0,
-            "clear the silenced notifications",
-        )
-        ipc("notifications", "setDnd", "off")
-        wait_for(lambda: not state()["doNotDisturb"], "DND off")
         # A sender that withdraws its notification after the popup left takes its
         # buttons with it: the center is told, without any other change.
         closing = subprocess.Popen(
@@ -1900,7 +1541,10 @@ try:
         ipc("notifications", "dismissAll")
         wait_for(lambda: state()["popups"] == 0 and state()["retainedActions"] == 1, "withdrawn notification retained")
         wait_for(
-            lambda: json.loads(ipc("foamy.notification-center.test", "liveActions")).get(key) == ["Mark read"],
+            lambda: (
+                json.loads(ipc("foamy.notification-center.test", "liveActions")).get(key, {}).get("labels")
+                == ["Mark read"]
+            ),
             "center shows the retained button",
         )
         subprocess.run(

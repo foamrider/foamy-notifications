@@ -94,7 +94,8 @@ ListView {
   Component.onCompleted: {
     contentItem.transform = [slideShift]
     settledContentY = contentY
-    reconcile()
+    // An output window can complete before its service has bound the groups.
+    Qt.callLater(reconcile)
   }
 
   // While the pointer is over the stack, a card that leaves above it keeps its

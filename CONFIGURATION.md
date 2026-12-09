@@ -128,7 +128,7 @@ lost for lack of room:
   notification (D-Bus `CloseNotification`) withdraws it: it never shows and
   goes to history. A card on screen stays when its sender closes it, without
   its actions, as before. Notification Center removals (`releaseHistory`,
-  `releaseHistoryBefore`) and its clicks (`invokeDefault`) reach waiting
+  `releaseHistoryBefore`) and its clicks (`invokeDefaultV2`) reach waiting
   cards too.
 - **DND, snoozes and fullscreen.** A waiting card has not been seen, so it is
   treated like a new arrival: turning on DND sends it to history, unless it
@@ -294,9 +294,8 @@ icons and app-focus clicks are unaffected, as are notifications with file images
 Foamy keeps its own state in `$XDG_STATE_HOME/foamy-notifications/`
 (normally `~/.local/state/foamy-notifications/`, mode 0700): `popups/` (one
 file per visible or waiting popup), `history/` (newest 100), `images/` (normalized PNGs),
-`state.json` (DND and snoozes), `handled` (keys of handled notifications,
-newest 1,000, read by Notification Center) and `approved-commands.json` (the
-commands you chose **Always allow** for; see README). Omarchy 4.5 owns
+`state.json` (DND and snoozes) and `handled` (keys of handled notifications,
+newest 1,000, read by Notification Center). Omarchy 4.5 owns
 `~/.local/state/omarchy/notifications`; on its first start this version moves
 Foamy's old files out of there once (see README, "Omarchy 4.5"). All writes go
 through one long-lived helper process (`foamy-notifications-helper serve`),
@@ -309,37 +308,6 @@ Notification Center is optional and never touches these files: it reads them
 entries (`releaseHistory`, `releaseHistoryBefore`) or change settings
 (`setPreference`). Foamy tells the center about handled clicks with
 `foamy.notification-center.store handled`.
-
-`approved-commands.json` is `{"version": 1, "commands": [[program, arg, …], …],
-"removedPresets": [[program, arg, …], …]}` with no other key, at most 100
-commands and at most 100 removed built-in commands (`removedPresets` is
-optional; see README, "Always-allowed commands"); an entry written twice
-counts once, and Foamy writes each once. Each command is 1–32 strings of at
-most 4,096 characters, without NUL, and a program that is not empty and does
-not start with `-`. The helper reads it only when it is a regular file (not a
-symlink) owned by you, not writable by its group or others, and at most 256
-KiB, and never writes a list larger than that (**Always allow** then fails as
-"full"). A missing file allows the three built-in commands and nothing else.
-A change (Always allow, a removal) holds `approved-commands.lock` in the same
-directory from its read to its replace, and fails as "busy" when another
-helper process holds it for 2 seconds.
-
-Nothing is cached for a run. At each click on a sender's command, Foamy asks
-the helper whether that exact argument list is allowed, and the helper reads
-the file as it is at that moment: an edit, a repaired file or a new state
-directory counts at the next click. A command runs without the prompt only
-when the helper answers "allowed"; a file that breaks a rule (also a
-symlink), a helper that is busy, unavailable or has not answered within 2
-seconds, and a full job queue open the prompt. A file that breaks a rule is
-kept unchanged and asks for every command, the built-in ones too. Foamy does
-not watch the file: the list in Notification Center's settings is read when
-they show it and after Foamy's own writes. When that read fails for another
-reason (the helper is busy or restarting), Foamy reads it again after 1, 2, 4
-… at most 60 seconds; without a helper for this computer it stops trying and
-reports that. A list that cannot be read turns **Always allow** off. A save
-that fails reads the list again, so the list shown is the one in the file.
-Only the approval prompt and your own edit of the file add an entry or bring
-a removed built-in back; Notification Center can list and remove them.
 
 DND bypass trusts `app_name` `omarchy-action` and critical `notify-send`, as
 stock does. Any session-bus client can claim those names, so DND is a courtesy
@@ -390,37 +358,9 @@ bash tests/kit-check.sh
 FOAMY_HELPER="[\"$PWD/bin/aarch64/foamy-notifications-helper\"]" python3 -m unittest discover -s tests -p '*_test.py'
 ```
 
-The tests need Python 3; the plugin does not.
-
-```sh
-omarchy plugin validate .
-node --test tests/*.test.cjs
-python3 -m unittest discover -s tests -p '*_test.py' -v
-python3 tests/render.py
-python3 tests/ui.py
-python3 tests/browser-ui.py
-python3 tests/motion.py
-python3 tests/runtime.py
-# The overflow queue: order, timers, replacements, CloseNotification, DND,
-# restart survival, screen space, the hover rule and the hold while hovered,
-# an output that goes away, plus the stock IPC contract and no running timer
-# at idle:
-python3 tests/overflow-runtime.py
-# The shipped popup windows on two offscreen outputs: which output shows
-# which cards and the waiting count, and no binding loop or TypeError in the
-# log while cards show, go and the windows unmap:
-python3 tests/windows-runtime.py
-# Stalled-worker floods, raw 4 MiB buffers, replacements, context backlog,
-# a failing context query, and a helper that dies and restarts with backoff:
-python3 tests/queue-runtime.py
-# Center preference saves through the host API (shell.updateEntryInline):
-python3 tests/preferences-runtime.py
-# Real popup image intake: D-Bus hint, helper conversion, card image
-# (needs ImageMagick 7 and file):
-python3 tests/images-ui.py
-# Also exercise the center, if its checkout is available:
-FOAMY_CENTER_SOURCE=/path/to/foamy-notification-center python3 tests/runtime.py
-```
+Run `tests/validate.sh` for the offscreen checks. The [test suite](tests/suite.sh)
+lists each command. Set `FOAMY_CENTER_SOURCE` to a Notification Center checkout to
+exercise the peer integration in `tests/runtime.py`.
 
 These tests put real popups on the live desktop (layer-shell surfaces on the
 running compositor), so they run only on purpose: each one refuses to start,

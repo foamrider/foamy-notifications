@@ -1,4 +1,4 @@
 BrowserIcons 1.0 BrowserIcons.qml
-CommandApproval 1.0 CommandApproval.qml
 NotificationCard 1.0 NotificationCard.qml
 NotificationStack 1.0 NotificationStack.qml
+PopupQueue 1.0 PopupQueue.qml

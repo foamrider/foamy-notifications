@@ -33,10 +33,16 @@ worker = app / "plugin/bin" / os.uname().machine / "foamy-notifications-helper"
 worker.rename(worker.with_suffix(".real"))
 worker.write_text(
     '#!/bin/sh\nif [ "$1" = serve ]; then while [ -f "$HOME/hold-read" ]; do sleep 0.02; done; fi\n'
+    'if [ "$1" = settings-save ] && [ -f "$HOME/bad-save-reply" ]; then cat >/dev/null; cat "$HOME/bad-save-reply"; exit 0; fi\n'
     'exec "$0.real" "$@"\n'
 )
 worker.chmod(0o755)
 service = (source / "Service.qml").read_text()
+# Empty path leaves the real FileView idle until the fixture supplies shell.json.
+service = service.replace(
+    'path: service.home + "/.config/omarchy/shell.json"',
+    'path: service.shell.holdConfig ? "" : service.home + "/.config/omarchy/shell.json"',
+)
 (app / "plugin/Service.qml").write_text(service[: service.index("  Variants {")] + "}\n")
 (app / "shell.qml").write_text("""import QtQuick
 import Quickshell
@@ -47,6 +53,7 @@ ShellRoot {
  QtObject {
   id: fakeShell
   property bool refuse: false
+  property bool holdConfig: false
   property int writes: 0
   function updateEntryInline(id, settings) {
    if (refuse || id !== "foamy.notifications") return false
@@ -65,9 +72,18 @@ ShellRoot {
  }
  Loader { id: loader; sourceComponent: Component { Plugin.Service { shell: fakeShell } } }
  property var notifications: loader.item
+ property var shownTitles: []
+ Connections {
+  target: notifications
+  function onDisplayGroupsChanged() {
+   for (var group of notifications.displayGroups) shownTitles.push(group.summary)
+  }
+ }
  Timer { id: settle; interval: 350 }
 
  IpcHandler { target: "preferences-test"
+  function holdConfig(on: bool): void { fakeShell.holdConfig = on }
+  function wasShown(title: string): bool { return shownTitles.includes(title) }
   function refuse(on: bool): void { fakeShell.refuse = on }
   function detach(): void { notifications.shell = null }
   function storeReady(): bool { return notifications !== null && notifications.storeReady }
@@ -176,6 +192,14 @@ def preferences():
     return json.loads(ipc("foamy.notifications", "preferences"))
 
 
+def notify_chat(summary):
+    subprocess.run(["notify-send", "-a", "Chat", summary], env=env, check=True, timeout=5)
+
+
+def popup_count():
+    return json.loads(ipc("foamy.notifications", "state"))["popups"]
+
+
 def entry():
     return [p for p in json.loads((config / "shell.json").read_text())["plugins"] if p["id"] == "foamy.notifications"][
         0
@@ -234,6 +258,40 @@ def enable_service():
     wait(lambda: ipc("preferences-test", "storeReady") == "true")
 
 
+def critical_at_startup(state_dir, order):
+    title = "Critical startup " + order
+    config_path = config / "shell.json"
+    hold_read = home / "hold-read"
+    ipc("preferences-test", "enableService", "false")
+    if order == "missing-config":
+        config_path.unlink()
+    if order == "config-first":
+        hold_read.touch()
+    else:
+        ipc("preferences-test", "holdConfig", "true")
+    ipc("preferences-test", "enableService", "true")
+    if order == "config-first":
+        wait(lambda: preferences()["settings"]["dndSilenceCritical"], label="config arrived before state")
+    else:
+        wait(lambda: "app:Chat" in json.loads(ipc("notifications", "snoozes")), label="state arrived before config")
+    subprocess.run(["notify-send", "-a", "notify-send", "-u", "critical", title], env=env, check=True, timeout=5)
+    assert ipc("preferences-test", "wasShown", title) == "false", f"{order}: critical popup appeared too early"
+    if order == "config-first":
+        hold_read.unlink()
+    else:
+        ipc("preferences-test", "holdConfig", "false")
+    if order == "missing-config":
+        wait(lambda: ipc("preferences-test", "wasShown", title) == "true", label="failed config read releases delivery")
+        ipc("notifications", "dismissAll")
+    else:
+        wait(
+            lambda: any(json.loads(p.read_text())["summary"] == title for p in (state_dir / "history").glob("*.json")),
+            label=order + ": saved DND and silence-critical archived the arrival",
+        )
+        assert ipc("preferences-test", "wasShown", title) == "false", f"{order}: archived popup flashed on screen"
+    print("PASS critical notification during startup:", order)
+
+
 try:
     # A failed settings migration must not let snoozing in this session create a default state file.
     legacy = Path(env["XDG_STATE_HOME"]) / "omarchy/notifications.json"
@@ -242,8 +300,14 @@ try:
         json.dumps({"version": 4, "dnd": True, "snoozes": {"app:Chat": int(time.time() * 1000) + 3600000}})
     )
     legacy.chmod(0)
+    hold_read = home / "hold-read"
+    hold_read.touch()
     proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
     wait(lambda: ipc("notifications", "ping") == "ok", 30)
+    notify_chat("Session-only startup")
+    assert popup_count() == 0, "notification appeared before the failed read settled"
+    hold_read.unlink()
+    wait(lambda: popup_count() == 1, label="session-only startup released the notification")
     wait(lambda: ipc("preferences-test", "storeReady") == "true")
     assert ipc("notifications", "setDnd", "on") == "on"
     assert ipc("notifications", "snoozeAll", "15") == "ok"
@@ -261,6 +325,13 @@ try:
     wait(lambda: ipc("notifications", "dndState") == "on", label="restored legacy DND")
     assert "app:Chat" in json.loads(ipc("notifications", "snoozes"))
     ipc("preferences-test", "enableService", "false")
+    quiet_config = json.loads(json.dumps(stored))
+    quiet_config["plugins"][1]["dndSilenceCritical"] = True
+    (config / "shell.json").write_text(json.dumps(quiet_config))
+    for order in ("state-first", "config-first", "missing-config"):
+        critical_at_startup(state.parent, order)
+    ipc("preferences-test", "enableService", "false")
+    (config / "shell.json").write_text(json.dumps(stored))
     original = state.read_bytes()
     enable_service()
     wait(lambda: "app:Chat" in json.loads(ipc("notifications", "snoozes")), label="loaded settings")
@@ -319,6 +390,16 @@ try:
     ipc("preferences-test", "enableService", "false")
     enable_service()
     assert preferences()["settingsPersistenceError"] == "" and ipc("notifications", "dndState") == "off"
+    # A successful exit with a malformed receipt cannot confirm persistence.
+    bad_reply = home / "bad-save-reply"
+    bad_reply.write_text(json.dumps({"revision": ["not-a-revision"]}))
+    ipc("notifications", "setDnd", "on")
+    wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="malformed receipt settles the writer")
+    assert preferences()["settingsPersistenceError"] == failure, "malformed settings receipt confirmed a save"
+    assert json.loads(managed.read_text()) == updated
+    bad_reply.unlink()
+    ipc("preferences-test", "enableService", "false")
+    enable_service()
     newer = base / "new-managed.json"
     newer.write_bytes(managed.read_bytes())
     other_link = state.with_name("new-link")
@@ -379,16 +460,29 @@ try:
         ipc("preferences-test", "holdWriter", "false")
     # A save still running when the service reloads belongs to the edit: the next
     # service refuses edits until it has read the state that save wrote.
+    assert ipc("notifications", "setDnd", "on") == "on"
+    wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="DND saved before the held write")
     gate.touch()
     ipc("preferences-test", "holdWriter", "true")
-    assert ipc("notifications", "setDnd", "on") == "on"
+    assert ipc("notifications", "setDnd", "off") == "off"
     wait(lambda: ipc("preferences-test", "writerRunning") == "true", label="save in flight before reload")
     ipc("preferences-test", "enableService", "false")
+    stamp = int(time.time() * 1000)
+    popup_file = state.parent / "popups" / f"{stamp}-991.json"
+    title = "Restored snoozed chat"
+    popup_file.write_text(json.dumps(dict(timestamp=stamp, originalId=991, app="Chat", summary=title, queued=True)))
     enable_service()
-    assert ipc("notifications", "setDnd", "off") == loading, "accepted an edit before the earlier save settled"
+    assert ipc("preferences-test", "wasShown", title) == "false", "waiting popup showed while the writer was held"
+    assert ipc("notifications", "setDnd", "on") == loading, "accepted an edit before the earlier save settled"
     gate.unlink()
-    wait(lambda: ipc("notifications", "dndState") == "on", label="read the save that finished after reload")
-    assert json.loads(newer.read_text())["dnd"] is True and preferences()["settingsPersistenceError"] == ""
+    wait(lambda: "app:Chat" in json.loads(ipc("notifications", "snoozes")), label="read after the held save")
+    assert ipc("notifications", "dndState") == "off"
+    assert json.loads(newer.read_text())["dnd"] is False and preferences()["settingsPersistenceError"] == ""
+    wait(lambda: (state.parent / "history" / popup_file.name).exists(), label="restored waiting card archived")
+    assert not popup_file.exists() and ipc("preferences-test", "wasShown", title) == "false"
+    print("PASS restored waiting notification went to history after the held writer settled, with DND off")
+    assert ipc("notifications", "setDnd", "on") == "on"
+    wait(lambda: ipc("preferences-test", "writerBusy") == "false", label="DND restored before the refusal test")
     # A refusal while an earlier save runs makes later edits session-only. The
     # earlier save's success must not hide that warning or re-enable saving.
     gate.touch()
@@ -411,6 +505,7 @@ try:
     )
     ipc("preferences-test", "holdWriter", "false")
     saved = newer.read_bytes()
+    history = state.parent / "history"
     for valid in (False, True):
         ipc("preferences-test", "enableService", "false")
         newer.write_bytes(saved if valid else b"unrecognized settings")
@@ -420,10 +515,20 @@ try:
         wait(lambda: ipc("notifications", "ping") == "ok")
         assert ipc("notifications", "setDnd", "off") == loading
         assert preferences()["settingsPersistenceError"] == failure, "reload hid the warning before reading settings"
+        if valid:
+            notify_chat("Snoozed at startup")
+            assert popup_count() == 0, "snoozed notification appeared before settings loaded"
         hold_read.unlink()
         wait(lambda: ipc("preferences-test", "storeReady") == "true")
         if valid:
             wait(lambda: preferences()["settingsPersistenceError"] == "", label="confirmed recovery")
+            wait(
+                lambda: any(
+                    json.loads(path.read_text())["summary"] == "Snoozed at startup" for path in history.glob("*.json")
+                ),
+                label="startup sender snooze applied to history",
+            )
+            assert popup_count() == 0
         else:
             wait(lambda: ipc("preferences-test", "lastError") == "Could not read notification settings")
             assert preferences()["settingsPersistenceError"] == failure, "failed reload cleared the warning"
@@ -440,6 +545,12 @@ try:
     }, entry()
     assert json.loads((config / "shell.json").read_text())["plugins"][0] == stored["plugins"][0]
     wait(lambda: preferences()["settings"]["compact"] is False)
+    good_config = (config / "shell.json").read_text()
+    (config / "shell.json").write_text('{"plugins":{}}')
+    wait(lambda: json.loads(ipc("foamy.notifications", "state"))["configError"], label="rejected malformed plugins")
+    assert preferences()["settings"]["compact"] is False
+    (config / "shell.json").write_text(good_config)
+    wait(lambda: not json.loads(ipc("foamy.notifications", "state"))["configError"], label="accepted repaired config")
     # Enabling duplicate grouping lifts the legacy browser override.
     assert save("groupDuplicates", True) == ""
     assert entry()["groupDuplicates"] is True and entry()["browserGrouping"] == "browser", entry()

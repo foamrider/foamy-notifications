@@ -13,6 +13,12 @@ function stack(limit, options = {}) {
   const state = {rows: [], shown: {}, waiting: {}, ranks: {}, since: {}, arrivals: {}, top: 0, bottom: 0, seq: 0, pinned: new Set(), history: [],
     holding: false, held: {}, released: {}, now: 1000000, waitingSince: {}}
   state.rebuild = () => {
+    state.rows = state.rows.filter(r => {
+      const key = Logic.imageStem(r)
+      if (!Logic.waitingExpired(r.urgency, state.waitingSince[key], state.now, options.maxWait)) return true
+      state.history.push(key)
+      return false
+    })
     const groups = Preferences.groups(state.rows, true, 'browser', {browser: () => false})
     const canWait = group => !group.keys.every(key => (options.replays || new Set()).has(key))
     // As Service.rebuildGroups: hold arrivals while hovered; released ones plan as new arrivals.
@@ -24,7 +30,7 @@ function stack(limit, options = {}) {
       top: state.top, bottom: state.bottom, seq: state.seq, queueLimit: options.queueLimit, pinned: group => state.pinned.has(group.key),
       canWait, held: group => group.keys.every(key => held[key]), now: state.now, maxWait: options.maxWait, waitingSince: state.waitingSince})
     state.top = plan.top; state.bottom = plan.bottom; state.seq = plan.seq; state.waitingSince = plan.waitingSince
-    const gone = plan.dropped.flatMap(group => group.keys).concat(plan.evicted, plan.aged)
+    const gone = plan.dropped.flatMap(group => group.keys).concat(plan.evicted)
     state.history.push(...gone)
     state.rows = state.rows.filter(r => gone.indexOf(Logic.imageStem(r)) < 0)
     state.shown = {}; state.waiting = {}
@@ -424,6 +430,38 @@ test('critical cards are never aged out of the queue', () => {
   s.advance(3600000)
   assert.deepEqual(s.queue(), ['First alert'])
   assert.deepEqual(s.history, [])
+})
+
+test('a free slot uses the surviving duplicates for identity and queue order', () => {
+  const s = stack(2, {maxWait: 10000})
+  // A replacement inherited the oldest queue position, but its wait is
+  // over. The other member of its group still has its own place and clock.
+  s.rows = [row(4, 'Duplicate'), row(3, 'Duplicate'), row(2, 'Next'), row(1, 'Shown')]
+  s.shown = {'1001-1': true}
+  s.waiting = {'1002-2': true, '1003-3': true, '1004-4': true}
+  s.arrivals = {'1004-4': 1000}
+  s.waitingSince = {'1002-2': s.now - 500, '1003-3': s.now - 200, '1004-4': s.now - 10000}
+  s.rebuild()
+  assert.deepEqual(s.visible(), ['Shown', 'Next'])
+  assert.deepEqual(s.history, ['1004-4'])
+  assert.deepEqual(s.plan.waiting[0].keys, ['1003-3'])
+  assert.equal(s.plan.waiting[0].originalId, 3)
+  assert.equal(s.plan.nextAging, s.now + 9800)
+  s.leave(2)
+  const duplicate = s.plan.visible[1]
+  assert.equal(duplicate.key, '1003-3')
+  assert.equal(duplicate.originalId, 3)
+})
+
+test('releasing a hold at its wait deadline expires only the overdue arrival', () => {
+  const s = stack(3, {maxWait: 10000})
+  s.arrive(row(1, 'Shown')); s.hover(); s.arrive(row(2, 'Overdue'))
+  s.advance(5000); s.arrive(row(3, 'Fresh'))
+  s.now += 5000
+  s.unhover()
+  assert.deepEqual(s.visible(), ['Fresh', 'Shown'])
+  assert.deepEqual(s.history, ['1002-2'])
+  assert.equal(s.plan.nextAging, 0)
 })
 
 test('a card sent back to the queue measures its wait from then, not from its arrival', () => {

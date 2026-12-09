@@ -44,9 +44,6 @@ crash = base / "crash"
 context_fail = base / "context-fail"
 # While it exists, the worker takes a job and never answers it (a hung helper).
 hang = base / "hang"
-# While it exists, the answer to a click's approval check ("allowed") waits.
-allowed_stall = base / "allowed-stall"
-allowed_started = base / "allowed-started"
 # One "start <time>" or "crash <time>" line per event; CLOCK_MONOTONIC is
 # system-wide, so the times of different worker processes compare.
 serve_events = base / "serve-events"
@@ -102,10 +99,6 @@ if sys.argv[1:] == ['serve']:
             job = json.loads(line)
         except ValueError:
             job = {}
-        if isinstance(job, dict) and job.get('op') == 'allowed' and not stall(ALLOWED_STALL, ALLOWED_STARTED, 20):
-            reply = {'id': job.get('id'), 'ok': False, 'out': '', 'error': 'test worker stall timed out'}
-            sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()
-            continue
         if isinstance(job, dict) and job.get('op') == 'write' and not stall(STALL, STARTED, 30):
             reply = {'id': job.get('id'), 'ok': False, 'out': '', 'error': 'test worker stall timed out'}
             sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()
@@ -125,8 +118,6 @@ if sys.argv[1:] == ['settings-save'] and not stall(SETTINGS_GATE, SETTINGS_START
     sys.exit(1)
 os.execv(real, [real] + sys.argv[1:])
 """.replace("CONTEXT_FAIL", repr(str(context_fail)))
-    .replace("ALLOWED_STALL", repr(str(allowed_stall)))
-    .replace("ALLOWED_STARTED", repr(str(allowed_started)))
     .replace("SETTINGS_GATE", repr(str(settings_gate)))
     .replace("SETTINGS_STARTED", repr(str(settings_started)))
     .replace("HANG", repr(str(hang)))
@@ -156,9 +147,6 @@ cli = base / "bin"
 cli.mkdir()
 (cli / "hyprctl").write_text('#!/bin/sh\nprintf "[]\\n"\n')
 (cli / "hyprctl").chmod(0o755)
-# The approval prompt needs a named output even in this windowless fixture.
-screens = base / "screens.json"
-screens.write_text(json.dumps({"screens": [{"name": "TEST-1", "width": 1280, "height": 720}]}))
 env = dict(
     os.environ,
     HOME=str(home),
@@ -166,7 +154,7 @@ env = dict(
     XDG_STATE_HOME=str(base / "state"),
     XDG_RUNTIME_DIR=str(runtime),
     PATH=str(cli) + ":" + os.environ["PATH"],
-    QT_QPA_PLATFORM=f"offscreen:configfile={screens}",
+    QT_QPA_PLATFORM="offscreen",
     QT_QUICK_BACKEND="software",
     QT_QPA_PLATFORMTHEME="basic",
     QT_STYLE_OVERRIDE="Fusion",
@@ -180,6 +168,8 @@ settings = base / "state/foamy-notifications/state.json"
 settings.parent.mkdir(parents=True, exist_ok=True)
 saved_snoozes = {"app:Chat": int(time.time() * 1000) + 3600000}
 settings.write_text(json.dumps({"version": 5, "dnd": True, "snoozes": saved_snoozes}))
+# Build the large D-Bus variant before starting the clock on the held settings reply.
+raw = GLib.Variant("(iiibiiay)", (1024, 1024, 4096, True, 8, 4, bytes([40, 80, 120, 255]) * (1024 * 1024)))
 settings_gate.touch()
 log = (base / "runtime.log").open("w")
 process = hostenv.ProcessGroup(["quickshell", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
@@ -243,7 +233,6 @@ def send(title, icon="foot", replace=0, hints="{'urgency': <byte 2>}"):
 
 # A persistent sender delivers valid 4 MiB pixel buffers without command-line size limits.
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-raw = GLib.Variant("(iiibiiay)", (1024, 1024, 4096, True, 8, 4, bytes([40, 80, 120, 255]) * (1024 * 1024)))
 
 
 def send_buffer(title, alias="image-data", replace=0, file_hint=""):
@@ -338,6 +327,11 @@ try:
     # Delay the actual settings-read reply, including its disk revision.
     wait(settings_started.exists, "settings reply held", 30)
     assert ipc("notifications", "isDnd") == "off" and json.loads(ipc("notifications", "snoozes")) == {}
+    send("Startup notification")
+    send_buffer("Startup raw notification")
+    withdrawn = send("Startup before withdrawal")
+    notify_then_close(withdrawn, "Updated before startup withdrawal", "foot", {})
+    assert state()["popups"] == 0, "startup notification appeared before settings loaded"
     attempts = [
         ("setDnd", "off"),
         ("setDnd", "on"),
@@ -353,6 +347,17 @@ try:
     wait(lambda: ipc("notifications", "isDnd") == "on", "hydrated saved DND")
     assert json.loads(ipc("notifications", "snoozes")) == saved_snoozes
     assert not json.loads(ipc("foamy.notifications", "preferences"))["settingsPersistenceError"]
+
+    history = settings.parent / "history"
+    wait(lambda: not state()["busy"] and len(list(history.glob("*.json"))) == 3, "startup arrivals archived")
+    assert {json.loads(path.read_text())["summary"] for path in history.glob("*.json")} == {
+        "Startup notification",
+        "Startup raw notification",
+        "Updated before startup withdrawal",
+    }
+    assert state()["popups"] == 0 and not list((settings.parent / "popups").glob("*.json"))
+    assert ipc("notifications", "clear") == "ok"
+    wait(lambda: not state()["busy"], "startup history cleared")
 
     # The next batch arrives before the first save returns its new revision.
     settings_started.unlink()
@@ -379,7 +384,6 @@ try:
     ipc("notifications", "setDnd", "on")
     send_buffer("Action retained through failed clear", alias="")
     wait(lambda: not state()["busy"] and state()["retainedActions"] == 1, "DND action retained")
-    history = base / "state/foamy-notifications/history"
     held = history.with_name("held-history")
     history.rename(held)
     history.touch()
@@ -640,24 +644,6 @@ try:
         "a failed context query delivers the card",
     )
     context_fail.unlink()
-    # The helper does not answer a click's approval check: after 2 s the
-    # prompt opens anyway (approvalCheckLate), and the late answer changes
-    # nothing. The command (never run here) is no real program.
-    ipc("notifications", "dismissAll")
-    wait(lambda: state()["popups"] == 0 and not state()["busy"], "approval check setup")
-    allowed_stall.touch()
-    send("Command check", hints="""{'urgency': <byte 1>, 'omarchy-exec-argv': <'["foamy-test-not-run"]'>}""")
-    wait(lambda: state()["popups"] == 1 and not state()["busy"], "the command card shows")
-    ipc("notifications", "invokeLast")
-    wait(lambda: allowed_started.exists() and state()["checking"], "the click asks the helper")
-    asked = time.monotonic()
-    wait(lambda: state()["approval"] is not None, "the prompt opens without the helper's answer", 6)
-    assert time.monotonic() - asked >= 1.5 and not state()["checking"], state()
-    allowed_stall.unlink()
-    time.sleep(0.5)
-    assert state()["approval"] is not None and not state()["busy"], state()
-    ipc("notifications", "dismissAll")
-    wait(lambda: state()["approval"] is None and state()["popups"] == 0, "approval check cleanup")
     # A helper that really dies: the job in flight fails once and is not
     # replayed, restarts back off (1 s, then 2 s, never a 1 Hz loop), and the
     # cards still show while persistence is down.
@@ -740,7 +726,7 @@ try:
     for unexpected in ["Invalid notification image result", "callback failed", "ReferenceError", "TypeError", "ERROR"]:
         assert not any(unexpected in line for line in lines), output
     print(
-        "PASS: real stalled-worker DND/popup floods, byte/count plateaus, cancellation, oversized intake/replacement rejection, update then close (also before the first insert), cleanup, raw-pixel release/retention replacements, primitive context backlog and recovery, failed context query, a late approval check opens the prompt, helper crash with restart backoff, a hung helper stopped at the job deadline"
+        "PASS: real stalled-worker DND/popup floods, byte/count plateaus, cancellation, oversized intake/replacement rejection, update then close (also before the first insert), cleanup, raw-pixel release/retention replacements, primitive context backlog and recovery, failed context query, helper crash with restart backoff, a hung helper stopped at the job deadline"
     )
     print(
         "DND plateau:",

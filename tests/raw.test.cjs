@@ -7,19 +7,18 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../Service.
 function fixture(rows=[]) {
   const later=[], writes=[], cancelled=[]
   const s=vm.createContext({NotificationLogic:Logic,Features:require("./qml-js.cjs")("Features.js"),snoozes:{},NotificationUrgency:{Critical:2},
-    liveRefs:{},liveKeys:{},retainedHistory:{},pendingNotifications:[],busyKeys:{},handledKeys:{},lifetimes:{},
+    runningJob:null,popupFileQueue:[],replacementWrites:{},centerSources:{},liveRefs:{},liveKeys:{},retainedHistory:{},pendingNotifications:[],busyKeys:{},handledKeys:{},lifetimes:{},
     updateSignals:JSON.parse(source.match(/readonly property var updateSignals: (\[[\s\S]*?\])/)[1]),
-    preferences:{monitor:'focused',suppressFullscreen:false},doNotDisturb:false,
+    preferences:{monitor:'focused',suppressFullscreen:false},doNotDisturb:false,deliveryReady:true,
     Qt:{callLater:fn=>later.push(fn)},snapshotOf:n=>Logic.snapshotOf(n,1000),
     suppressForFullscreen:()=>false,refreshContext(){},scheduleRebuild(){},durationFor:()=>5000,
     popupModel:{get:i=>rows[i],get count(){return rows.length},setProperty(i,key,value){rows[i][key]=value},insert(i,row){rows.splice(i,0,row)}},
     cancelPendingWrites:keys=>cancelled.push(...keys),removePopupsByOriginalId(){return null},inheritPlace(){},restartLifetime(key,duration){s.lifetimes[key]=duration},
     persistPopupFile:row=>{writes.push({kind:'popup',row});return true},writeHistoryFile:row=>writes.push({kind:'history',row}),
     reportPersistenceError:message=>writes.push({kind:'error',message}),rejectNotification:n=>{n.tracked=false},
-    handleNotification:n=>writes.push({kind:'native',n}),
-    centerActionsChanged(){s.centerChanges++},centerChanges:0,checkApproval(){s.approvalChecks++},approvalChecks:0})
+    handleNotification:n=>writes.push({kind:'native',n}), centerActionsChanged(){s.centerChanges++}, centerChanges:0})
   s.service=s
-  for(const name of ['isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
+  for(const name of ['invalidateReplacementWrite','timestampForReplacement','needsMonitorContext','isQuiet','shouldBypassDnd','shouldArchiveSilenced','detachRawNotification','receiveDetachedSnapshot','handleDetachedSnapshot','receiveNotification','refreshPopup','dropRetained']) {
     const start=source.indexOf('  function '+name+'(')
     vm.runInContext(source.slice(start,source.indexOf('\n  }',start)+4),s)
   }
@@ -27,7 +26,7 @@ function fixture(rows=[]) {
 }
 function notification(image='image://qsimage/1') {
   const handlers={},names=JSON.parse(source.match(/readonly property var updateSignals: (\[[\s\S]*?\])/)[1])
-  const signals=Object.fromEntries(names.map(name=>[name,{connect:handler=>(handlers[name] ||= []).push(handler)}]))
+  const signals=Object.fromEntries(names.concat('closed').map(name=>[name,{connect:handler=>(handlers[name] ||= []).push(handler)}]))
   return {id:1,appName:'Chat',appIcon:'chat',summary:'Hello',body:'Message',image,hints:{},urgency:1,actions:[{identifier:'reply',text:'Reply'}],tracked:false,
     ...signals,emit(name){(handlers[name] || []).slice().forEach(handler=>handler())},change(image){this.image=image;this.emit('imageChanged')}}
 }
@@ -72,9 +71,8 @@ test('raw replacement releases visible/history references and queued writes even
   assert.equal(n.tracked,false)
   assert.deepEqual(Object.keys(s.liveRefs),[]);assert.deepEqual(Object.keys(s.retainedHistory),[])
   assert.deepEqual(cancelled,['10-1'])
-  // The center is told, and a command prompt for this notification is checked.
   assert.equal(s.centerChanges,1)
-  flush();assert.ok(s.approvalChecks>=1);assert.equal(rows[0].summary,'Updated');assert.equal(rows[0].actionsJson,'[]')
+  flush();assert.equal(rows[0].summary,'Updated');assert.equal(rows[0].actionsJson,'[]')
   assert.equal(writes.length,0)
 })
 test('raw snapshots preserve DND/fullscreen suppression, ephemeral policy and trusted bypass',()=>{
@@ -145,4 +143,19 @@ test('anchor unescaping stays linear on 16 KiB unclosed tags and never crosses e
   assert.ok(!rendered.includes('<a'),payload.slice(0,12))
   assert.ok(elapsed<50,`Markup.render took ${elapsed.toFixed(1)} ms on 16 KiB unclosed <a tags`)
  }
+})
+
+test('a raw update that detaches during forget saves the replacement under a fresh history key',()=>{
+ const n=notification(),row=Logic.snapshotOf(n,10),{s,flush,writes}=fixture()
+ s.liveRefs[1]=n;s.liveKeys[1]='10-1';s.retainedHistory['10-1']=row;n.tracked=true
+ s.actionNow=()=>10
+ s.runningJob={forgetKeys:['10-1']}
+ s.detachRawNotification(n)
+ s.handledKeys['10-1']=true
+ flush()
+ assert.equal(n.tracked,false)
+ assert.equal(writes.length,1)
+ assert.equal(writes[0].kind,'history')
+ assert.notEqual(Logic.imageStem(writes[0].row),'10-1')
+ assert.equal(writes[0].row.actionsJson,'[]')
 })

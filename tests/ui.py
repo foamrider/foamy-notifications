@@ -104,5 +104,3 @@ ShellRoot { FloatingWindow { visible: true; implicitWidth: 500; implicitHeight: 
 # on a hovered footer button.
 run_cards("tst_card.qml", testhost.KIT / "tests/fixtures/themes/dim-red.toml", 31)
 run_cards("tst_card_light.qml", testhost.KIT / "preview/themes/light.toml", 2)
-# The approval prompt with a full command box is taller than a card.
-run_cards("tst_approval.qml", testhost.KIT / "preview/themes/light.toml", 12, 760)

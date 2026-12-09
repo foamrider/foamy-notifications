@@ -131,57 +131,12 @@ continue to work (see "Omarchy 4.5" below).
   4.5 `omarchy-actions` hint, up to three, e.g. "Open" and "Omacut" on a screen
   recording) appear first in the footer. They run like a click command: handling
   is saved first, then the command starts.
-- A command that a notification asks to run (Omarchy's click command,
-  `omarchy-exec-argv`, and these buttons, `omarchy-actions`) runs only when you
-  approved that exact command. The first click opens a prompt above the card,
-  with a 2 px accent frame and a solid accent band "Command approval" that no
-  card can draw. It shows the whole command, each quoted argument in its own
-  row with its number in a gutter and a line above it, so one argument never
-  looks like two. Only the visible printable ASCII characters show as
-  themselves; every other character shows as its code, for example `\u{E5}` for å and
-  `\u{410}` for the Cyrillic А (a newline, tab or carriage return as `\n`,
-  `\t` or `\r`). Letters of different scripts can look the
-  same in the prompt's font (Latin A and Cyrillic А), so two different
-  commands could otherwise look alike. A space inside an argument shows as
-  `\u{20}` too, so it stays visible where a long argument wraps; two or more
-  spaces show as one escape with their count, for example `\u{20×120}`. So
-  one rule covers the box: every character but the visible printable ASCII
-  ones shows as an escape. A double quote or a backslash inside an argument
-  gets a backslash before it, so a sender's own text `\u{20}` shows as
-  `\\u{20}`, never as a space. A command with text that is not valid UTF-16
-  (a lone surrogate) is no command: the click neither asks nor runs it,
-  because the text shown, stored and run would differ. Choose **Run once**, **Always allow** or
-  **Cancel**. The prompt opens on the output where you clicked. The approving
-  controls work only after a short delay, only when the whole command was on
-  screen (scroll a long one to its end; a change of width asks for that
-  again) and only after the pointer was seen at least 32 px from where it was
-  when the prompt opened. Until then they are dimmed, and a line below the
-  command says "Move the pointer, or tap another spot, to use these buttons."
-  The release of the click that opened the prompt does not count, so a second
-  click on the same place, also on a card made to look like the prompt,
-  approves nothing. A press on Run once or Always allow 32 px or more from
-  that place approves at once, so one touch tap there is enough; with touch,
-  when the prompt opened without a pointer on its output (from the keyboard,
-  the center or IPC), the first tap sets the place and a tap on another spot
-  of the button, 32 px or more away, approves. The command box gets smaller on a
-  low output, so all three buttons stay on screen. **Cancel** always works, also
-  while **Always allow** is being saved: the command then does not run, but the
-  saved approval stays. A command longer than 2,048 shown characters cannot be approved. The
-  card stays while the prompt is open; the prompt closes when the notification
-  changes, is replaced or closed by its sender, or is dismissed, and a click
-  then asks again. The prompt also shows for a click from Notification Center
-  and during Do Not Disturb. With keyboard mode (`act`) the prompt starts on
-  Cancel; Tab and the arrow keys move, Up/Down scroll, Enter answers and Escape
-  declines. **Always allow** stores the exact argument list: after that, any
-  notification from any sender that carries the same list runs it on click
-  without asking. At each click Foamy's helper reads the file of
-  always-allowed commands again and answers for that exact list; a command
-  runs without the prompt only when the answer is "allowed". When the file
-  cannot be read, the helper is busy or does not answer within 2 seconds, the
-  prompt opens. Three Omarchy commands are always allowed from the start
-  (see [Always-allowed commands](#always-allowed-commands)). Remove
-  always-allowed commands in Notification Center's settings. The app's own D-Bus actions (`--action` with `notify-send`) are
-  callbacks to the sender, not commands, and never ask.
+- As in stock Omarchy, a structured command attached to a notification runs
+  on its first click. Foamy passes it as an argument array to the fixed process
+  launcher, so shell operators such as `;` and `&&` inside an argument stay
+  inside that argument. Any session-bus client can send these hints, so this is
+  a same-user trust boundary. The app's own D-Bus actions (`--action` with
+  `notify-send`) are callbacks to the sender and use the same one-click flow.
 - Body text renders the stock 4.5 markup subset (bold, italic, underline,
   strike, line breaks); other tags stay literal and entities are decoded.
 - Explicit link/meeting buttons open validated HTTP(S) destinations. Normal
@@ -214,31 +169,27 @@ notifications released as described above. Restored messages
 cannot recover old app callbacks. Failed actions keep the notification available
 for retry. The center retains its own history and optional image previews.
 
-Notification Center can invoke a live default action through
-`foamy.notifications invokeDefaultWithApproval <timestamp-id>` (older centers
-call `invokeDefault`). The method returns `invoked`, `checking` (a sender's
-command: Foamy asks its helper whether the command is always allowed, then
-runs it or opens its approval prompt), `approval` (Foamy opened its approval
-prompt and nothing ran), `unavailable`, `busy`, or `invalid`. The older name
-`invokeDefault` returns `invoked` in place of `checking` and `approval`: an
-older center takes every other answer but `busy` as a failure, and would then
-open the picture or focus the app and remove the entry while Foamy runs the
-command or asks. With such a center the click still asks in Foamy's prompt,
-and the center closes as after a run. It accepts only an exact current notification
-key and handles that notification without clearing its whole duplicate group.
-For a visible popup with its current tracked native identity, its structured
-command runs with the same persist-before-launch ordering as a popup click.
+The daemon advertises live notification actions through
+`foamy.notifications centerActionsV2`. Each actionable notification key maps to
+`{"revision":"…","labels":["…"]}`. A default-only notification has an empty label
+list. Its popup or history file carries the same opaque `actionRevision`. The
+center offers an action when its displayed row and the live offer agree.
 
-With the center enabled, a notification's live actions stay available after
-popup expiry, hiding, and DND silencing, so the center offers the same click and
-buttons as the popup: the sender's own actions, and Omarchy's structured click
-command (`omarchy-exec-argv`) and `--action` buttons (`omarchy-actions`).
-`foamy.notifications centerActions` returns `{ "<timestamp-id>": ["label", …] }`
-for every notification whose buttons the center may still press, and
-`invokeCenterActionWithApproval <timestamp-id> <index>` (or the older name
-`invokeCenterAction`) presses one (the same results as
-`invokeDefaultWithApproval`, and as `invokeDefault` for the older name). Foamy runs the action itself, with the popup's
-persist-before-launch ordering; the center only shows labels.
+`invokeDefaultV2 <timestamp-id> <revision>` invokes the click action.
+`invokeCenterActionV2 <timestamp-id> <index> <revision>` invokes a button.
+Both check the current native notification and handle only that key. A matching
+command uses the popup's persist-before-launch ordering. A replacement that
+arrives while the old click is being saved gets its own history key. The daemon
+saves the replacement before launching a command that could restart the shell.
+
+An `invoked` reply acknowledges acceptance. A refused command returns `failed`,
+and a replaced, released or expired revision returns `stale`. Other results
+are `unavailable`, `busy`, and `invalid`. An empty revision on `invokeDefaultV2`
+checks whether the center can use its archive fallback. Only `unavailable`
+permits that fallback.
+
+With the center enabled, the daemon keeps sender callbacks and Omarchy click
+and button commands after popup expiry, hiding, and DND silencing.
 
 These actions live only in this shell's memory, taken from the notification as
 it arrived: restored and archived command vectors are never used, and nothing is
@@ -256,93 +207,6 @@ After durable history removal, the center calls `releaseHistory <keysCsv>`
 The cutoff preserves notifications received after the clear request. Cleanup
 also covers visible popups and silenced notifications still being written.
 These cleanup calls are optional when using stock or older notifications.
-
-### Always-allowed commands
-
-**Built-in commands.** Three of Omarchy 4.5's first-run notices (the files
-`welcome.sh`, `wifi.sh` and `setup-agent.hook` in
-`~/.local/share/omarchy/install/user/first-run/`) ask for a click that runs
-one of these commands. Foamy allows these three exact commands without the
-prompt:
-
-- `omarchy-menu-keybindings` (opens the keybindings menu)
-- `omarchy-shell shell toggle omarchy.network` (opens the network panel)
-- `omarchy menu summon setup.default.agent` (opens the agent setup menu)
-
-This means that any sender, also a sandboxed app, can send a notification
-whose click runs one of these three. Each only opens a menu or a panel where
-you choose what happens.
-
-The other first-run notices start a command in a floating terminal:
-`omarchy-update`, `omarchy-setup-security-fingerprint` and
-`omarchy-setup-git`. These are not built in, so a click on them asks. The
-first two change the system after sudo authentication without a further
-question (the update starts, packages are installed and PAM files change),
-and the third changes your Git settings and can sign you in to GitHub. Choose
-**Always allow** if you want one of them to run without asking.
-
-The list of built-in commands is fixed in
-Foamy's helper: only the exact argument lists above match (one more, one less
-or one different argument asks), and no file, setting, IPC call or
-notification adds to it. They do not count against the 100 commands, so
-**Always allow** brings back a removed one also when the list is full.
-
-To remove one, select it in Notification Center's settings (the list marks it
-**Built in**) and remove it. A click on it then asks again, also after a
-restart or an update; the removal is stored in the file below. Choose
-**Always allow** in the prompt to allow it again.
-
-**Editing the list by hand.** You can approve your own commands in the file
-`~/.local/state/foamy-notifications/approved-commands.json` (in
-`$XDG_STATE_HOME` when that is set). Its format is JSON, one argument list
-(the program, then each argument as its own string) per command:
-
-```json
-{"version": 1, "commands": [["notify-send", "Backup", "done"]]}
-```
-
-The optional `"removedPresets": [[…], …]` holds the built-in commands you
-removed; delete an entry there to allow that built-in again. The helper reads
-the file only when all of these are true:
-
-- it has only the keys `version`, `commands` and `removedPresets` (a
-  misspelt key, such as `removedPreset`, is rejected);
-- it is a regular file, not a symlink, owned by you, and no other user or
-  group can write it (mode 0600 or 0644; a new file made with umask 002 is
-  0664, which is rejected);
-- it is at most 256 KiB, valid JSON (no trailing comma), with `"version": 1`;
-- `commands` holds at most 100 commands, and `removedPresets` at most 100
-  entries; an entry written twice counts once, and Foamy writes it once;
-- each command is a list of 1 to 32 strings, each at most 4,096 characters
-  and without NUL, whose program is not empty and does not start with `-`.
-  A command written as one string (`"notify-send Backup done"`) is rejected.
-
-Foamy does not watch the file. The helper reads it at each click, so an edit
-takes effect at the next click. A file that breaks a rule is kept as it is,
-and every command asks, the built-in ones too (Foamy cannot know which ones
-you removed); this is also true when the file is replaced by a symlink.
-When you repair the file (or replace the symlink with a regular file), the
-next click uses it. When the state directory is moved or made again, the
-helper reads the file at the path above, so commands in the moved folder no
-longer count. Notification Center's settings read the list when they show it
-and after Foamy changed it. For a file that breaks a rule they say "The list
-of always-allowed commands could not be read, so none are allowed."
-(`approvedCommands` reports the state `unreadable` and the error "Cannot
-read the always-allowed commands; none are allowed"), and **Always allow** is
-off until you fix or delete the file. A deleted file means no commands of
-your own and all three built-in commands.
-
-Foamy writes the file when you choose **Always allow** and when you remove a
-command in the settings. It then reads the file, changes it and replaces it in
-one step, holding the lock file `approved-commands.lock` beside it from the
-read to the replace, so two of Foamy's helper processes never undo each
-other's change; a change that cannot take the lock within 2 seconds fails and
-is shown as not saved. An edit saved while Foamy writes, or an editor that saves a copy it
-opened before Foamy wrote, can lose one of the two changes. Open the file
-again after you used the prompt or the settings.
-
-This is safe because only a process that can write your files can change
-this file, and such a process can already run any command as you.
 
 ## Omarchy 4.5
 
@@ -408,16 +272,14 @@ DND bypass rules also apply to snoozes; normal Omarchy action feedback still app
 
 The two plugins talk over IPC only; neither reads, writes or deletes the other's
 files or runs the other's scripts. Foamy publishes its read-only file locations
-with `foamy.notifications storeInfo`, and answers `invokeDefaultWithApproval`,
-`invokeCenterActionWithApproval`, `invokeDefault`, `centerActions`,
-`invokeCenterAction`, `approvedCommands`, `removeApprovedCommand`,
+with `foamy.notifications storeInfo`, and answers `invokeDefaultV2`,
+`centerActionsV2`, `invokeCenterActionV2`,
 `releaseHistory`, `releaseHistoryBefore` (which now also delete Foamy's own copies),
 `preferences` and `setPreference` (Foamy saves its own `shell.json` entry through
 the host's `shell.updateEntryInline`). It
 appends handled keys to its `handled` journal before running a click command,
 then calls `foamy.notification-center.store handled` and `peerChanged`
-(`store`, `preferences`, `actions` when its live actions change, or
-`approvals` when the always-allowed commands change). The
+(`store`, `preferences`, or `actions` when its live actions change). The
 foamy-kit `FoamyPeerIpc` answers in-process on 4.5 and falls back
 to `omarchy-shell`. Shared files are listed in `tests/shared-files.sha256`.
 
@@ -429,27 +291,6 @@ the error available until Foamy reads valid settings on reload; a save that
 started before the failure and finishes after it does not clear it. Each
 reload triggers `peerChanged("preferences")` again once it has read the
 settings, or failed to.
-
-`storeInfo` has `"commandApproval": true`: this Foamy runs a sender's command
-only after the user approved it in Foamy's own prompt, and its click and button
-calls can return `checking` and `approval`. Only a Foamy with the prompt has
-`invokeDefaultWithApproval` and `invokeCenterActionWithApproval`; a center calls
-only those, so an older Foamy (which ran commands without asking) answers with
-an error and runs nothing, even when the center's last `storeInfo` is out of
-date. `invokeDefault` and `invokeCenterAction` stay, with the same approval,
-for older centers; they answer `invoked` for a click Foamy took (see above). `approvedCommands` returns the list Foamy read last and reads it again (a
-later call has the new list):
-`{"state": "ready" | "loading" | "unreadable", "error": "…", "limit": 100,
-"commands": [{"argv": […], "display": "…", "builtIn": true | false}, …]}`,
-the built-in commands first, where `display` is the escaped text the prompt
-shows and `limit` bounds the commands that are not built in. `removeApprovedCommand '{"argv": […]}'` removes
-one. It returns `pending` while the helper saves the removal. The row leaves the list after confirmation.
-Other replies are `missing`, `busy`, `unavailable` (the list could not be
-read) or `invalid`; the argument is an object because `qs ipc call` splits an
-argument written as `[…]`; for a built-in command it stores the removal. No
-IPC call, setting or notification adds an approval or brings a removed
-built-in back: only the prompt's **Always allow** and your own edit of the
-file do.
 
 ## Verifying the helper binaries
 
